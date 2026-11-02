@@ -12,6 +12,9 @@ from embedding.embedder import Embedder
 from retrieval.vector_store import VectorStore
 from retrieval.ast_index import ASTIndex
 from agent.react_loop import process_query
+from web.validation import (
+    RepoValidationError, origin_matches, parse_repo_url, read_origin, repo_path, validate_ref,
+)
 
 
 console = Console()
@@ -30,26 +33,38 @@ def analyze(repo_url: str, branch: str | None):
     settings = Settings.load()
     repos_dir = Path(settings.repos_dir)
     repos_dir.mkdir(parents=True, exist_ok=True)
-    repo_name = repo_url.rstrip("/").split("/")[-1]
-    if repo_name.endswith(".git"):
-        repo_name = repo_name[:-4]
-    repo_path = repos_dir / repo_name
+    try:
+        repo_name = parse_repo_url(repo_url)
+        target = repo_path(repos_dir, repo_name)
+        branch = validate_ref(branch)
+    except RepoValidationError as exc:
+        console.print(f"[red]{exc}[/]")
+        sys.exit(1)
 
-    if repo_path.exists():
-        console.print(f"[yellow]仓库已存在 {repo_path}，跳过克隆[/]")
+    if target.exists():
+        existing = read_origin(target)
+        if existing is None:
+            console.print(f"[red]仓库已存在但无法读取 origin：{target}，请先删除[/]")
+            sys.exit(1)
+        if not origin_matches(existing, repo_url):
+            console.print(
+                f"[red]仓库目录 {target.name} 已属于 {existing}，拒绝将其复用于 {repo_url}；请先删除该目录或使用不同仓库名[/]"
+            )
+            sys.exit(1)
+        console.print(f"[yellow]仓库已存在 {target}，跳过克隆[/]")
     else:
         console.print(f"[green]正在克隆 {repo_url}...[/]")
         cmd = ["git", "clone", "--depth", "1"]
         if branch:
             cmd.extend(["--branch", branch])
-        cmd.extend([repo_url, str(repo_path)])
+        cmd.extend(["--", repo_url, str(target)])
         result = subprocess.run(cmd, capture_output=True, text=True)
         if result.returncode != 0:
             console.print(f"[red]克隆失败: {result.stderr}[/]")
             sys.exit(1)
 
     console.print("[green]正在使用 AST 解析代码...[/]")
-    nodes = parse_repo_cached(str(repo_path), settings.repo_cache_dir)
+    nodes = parse_repo_cached(str(target), settings.repo_cache_dir)
     console.print(f"[green]找到 {len(nodes)} 个函数/类[/]")
 
     console.print("[green]正在构建搜索索引...[/]")
@@ -78,7 +93,7 @@ def analyze(repo_url: str, branch: str | None):
             continue
 
         with console.status("[cyan]思考中...[/]"):
-            answer = process_query(query, str(repo_path), vector_store, ast_index, embedder, settings)
+            answer = process_query(query, str(target), vector_store, ast_index, embedder, settings)
         console.print(Markdown(answer))
         console.print()
 

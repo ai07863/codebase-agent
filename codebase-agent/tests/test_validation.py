@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 
 from web.validation import (
+    origin_matches,
     validate_ref,
     RepoValidationError,
     parse_repo_url,
@@ -76,3 +77,16 @@ def test_validate_ref_rejects_option_injection():
     for ref in ("--upload-pack=calc", "-x", "a b", "a..b", "/main", "main/", "a//b"):
         with pytest.raises(RepoValidationError):
             validate_ref(ref)
+
+
+def test_origin_matches_normalizes_github_urls():
+    assert origin_matches("https://github.com/psf/requests.git", "https://github.com/psf/requests")
+    assert origin_matches("https://github.com/psf/requests", "https://github.com/psf/requests.git")
+    assert origin_matches("git@github.com:psf/requests.git", "https://github.com/psf/requests")
+    assert origin_matches("https://github.com/psf/requests/", "https://github.com/psf/requests")
+
+
+def test_origin_matches_rejects_different_repositories():
+    assert not origin_matches("https://github.com/alice/demo", "https://github.com/bob/demo")
+    assert not origin_matches("", "https://github.com/psf/requests")
+    assert not origin_matches(None, "https://github.com/psf/requests")
