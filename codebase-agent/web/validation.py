@@ -1,4 +1,4 @@
-﻿import re
+import re
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -14,6 +14,8 @@ def parse_repo_url(url: str) -> str:
     parsed = urlparse((url or "").strip())
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise RepoValidationError("Only http(s) repository URLs are supported")
+    if parsed.query or parsed.fragment or parsed.username or parsed.password:
+        raise RepoValidationError("Repository URL must not include credentials, query, or fragment")
     segments = [segment for segment in parsed.path.split("/") if segment]
     if len(segments) != 2:
         raise RepoValidationError("URL must be in the form https://host/owner/repository")

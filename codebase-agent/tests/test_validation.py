@@ -1,4 +1,4 @@
-﻿from pathlib import Path
+from pathlib import Path
 
 import pytest
 
@@ -25,6 +25,13 @@ def test_parse_repo_url_rejects_non_http_schemes():
 def test_parse_repo_url_rejects_missing_repository_segment():
     with pytest.raises(RepoValidationError):
         parse_repo_url("https://github.com/psf")
+
+
+def test_parse_repo_url_rejects_query_and_fragment():
+    with pytest.raises(RepoValidationError):
+        parse_repo_url("https://github.com/psf/requests?tab=readme")
+    with pytest.raises(RepoValidationError):
+        parse_repo_url("https://github.com/psf/requests#readme")
 
 
 def test_parse_repo_url_rejects_extra_path_segments():
