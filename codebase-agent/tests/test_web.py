@@ -1,3 +1,4 @@
+from pathlib import Path
 import base64
 
 import pytest
@@ -62,3 +63,17 @@ def test_basic_auth_accepts_configured_credentials(monkeypatch):
     token = base64.b64encode(b"admin:secret").decode("ascii")
     resp = client.get("/repos", headers={"Authorization": f"Basic {token}"})
     assert resp.status_code == 200
+
+
+def test_analyze_rejects_invalid_branch(monkeypatch, tmp_path):
+    monkeypatch.setattr(web_main.settings, "repos_dir", str(tmp_path))
+
+    def _unexpected_run(*args, **kwargs):
+        raise AssertionError("git must not run for an invalid branch")
+
+    monkeypatch.setattr(web_main.subprocess, "run", _unexpected_run)
+    resp = client.post(
+        "/repos/analyze",
+        json={"repo_url": "https://github.com/psf/requests", "branch": "--upload-pack=calc"},
+    )
+    assert resp.status_code == 400

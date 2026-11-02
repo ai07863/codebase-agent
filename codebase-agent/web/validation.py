@@ -9,6 +9,8 @@ class RepoValidationError(ValueError):
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
+_REF_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+
 
 def parse_repo_url(url: str) -> str:
     parsed = urlparse((url or "").strip())
@@ -44,3 +46,17 @@ def repo_path(repos_dir: str | Path, name: str) -> Path:
     if target.parent != root:
         raise RepoValidationError("Repository path escapes the repositories directory")
     return target
+
+
+def validate_ref(ref: str | None) -> str | None:
+    if ref is None:
+        return None
+    if not isinstance(ref, str):
+        raise RepoValidationError("Branch must be a string")
+    if not ref or ref.strip() != ref:
+        raise RepoValidationError("Invalid branch name")
+    if ref.startswith("-") or ref.startswith("/") or ref.endswith("/"):
+        raise RepoValidationError("Invalid branch name")
+    if not _REF_RE.fullmatch(ref) or ".." in ref or "//" in ref:
+        raise RepoValidationError("Branch name contains unsupported characters")
+    return ref

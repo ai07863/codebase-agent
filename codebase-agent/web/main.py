@@ -28,7 +28,9 @@ from web.models import (
     FeedbackRequest,
 )
 from web.files import resolve_repo_file, slice_lines
-from web.validation import RepoValidationError, parse_repo_url, repo_path, validate_repo_name
+from web.validation import (
+    RepoValidationError, parse_repo_url, repo_path, validate_ref, validate_repo_name,
+)
 from web.store import ConversationStore
 from analysis.report import generate_report
 from analysis.pr_diff import fetch_pr_diff, parse_github_url
@@ -241,13 +243,14 @@ def analyze_repo(req: AnalyzeRequest):
     try:
         repo_name = parse_repo_url(req.repo_url)
         repo_dir = repo_path(repos_dir, repo_name)
+        branch = validate_ref(req.branch)
     except RepoValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if not repo_dir.exists():
         cmd = ["git", "clone", "--depth", "1"]
-        if req.branch:
-            cmd.extend(["--branch", req.branch])
+        if branch:
+            cmd.extend(["--branch", branch])
         cmd.extend(["--", req.repo_url, str(repo_dir)])
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
         if result.returncode != 0:

@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 
 from web.validation import (
+    validate_ref,
     RepoValidationError,
     parse_repo_url,
     repo_path,
@@ -63,3 +64,15 @@ def test_repo_path_stays_under_repos_dir(tmp_path: Path):
 def test_repo_path_rejects_escape(tmp_path: Path):
     with pytest.raises(RepoValidationError):
         repo_path(tmp_path, "../outside")
+
+
+def test_validate_ref_accepts_branch_names():
+    assert validate_ref(None) is None
+    assert validate_ref("main") == "main"
+    assert validate_ref("release/1.0") == "release/1.0"
+
+
+def test_validate_ref_rejects_option_injection():
+    for ref in ("--upload-pack=calc", "-x", "a b", "a..b", "/main", "main/", "a//b"):
+        with pytest.raises(RepoValidationError):
+            validate_ref(ref)

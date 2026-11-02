@@ -58,3 +58,11 @@ def test_pr_worktree_uses_private_ref_and_cleans_it_up(tmp_path: Path):
         text=True,
     )
     assert missing.returncode != 0
+
+
+def test_pr_worktree_reads_explicit_remote_ref_without_fetch_head(tmp_path: Path):
+    shared = _make_repo(tmp_path)
+    (shared / "app.py").write_text("def main():\n    return 2\n", encoding="utf-8")
+    _git(shared, "commit", "-q", "-am", "local branch move")
+    with PRWorktree(shared, 7) as worktree:
+        assert "return 1" in (worktree / "app.py").read_text(encoding="utf-8")
