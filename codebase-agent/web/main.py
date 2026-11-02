@@ -32,6 +32,7 @@ from web.validation import RepoValidationError, parse_repo_url, repo_path, valid
 from web.store import ConversationStore
 from analysis.report import generate_report
 from analysis.pr_diff import fetch_pr_diff, parse_github_url
+from analysis.pr_checkout import PRWorktree, PRWorktreeError
 
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -472,42 +473,34 @@ def get_graph(repo_name: str):
     return data
 
 
-def _checkout_pr_head(repo_path: Path, pr_number: int) -> None:
-    """Fetch the PR head so diff line numbers match the parsed source."""
-    try:
-        fetch = subprocess.run(
-            ["git", "-C", str(repo_path), "fetch", "--depth", "1", "origin", f"pull/{pr_number}/head"],
-            capture_output=True, text=True, timeout=180,
-        )
-        if fetch.returncode == 0:
-            subprocess.run(["git", "-C", str(repo_path), "checkout", "-f", "FETCH_HEAD"],
-                           capture_output=True, text=True, timeout=60)
-        else:
-            logger.warning("fetch PR head failed: %s", fetch.stderr)
-    except Exception as exc:
-        logger.warning("checkout PR head failed: %s", exc)
-
-
 @app.post("/analysis/pr", response_model=PRResponse)
 def analyze_pr(req: PRRequest):
     pr_info = parse_github_url(req.pr_url)
     if not pr_info:
         raise HTTPException(status_code=400, detail=f"Invalid PR URL: {req.pr_url}")
 
-    repo_name = pr_info.repo
-    repo_path = Path(settings.repos_dir) / repo_name
-    if not repo_path.exists():
-        cmd = ["git", "clone", "--depth", "1", f"https://github.com/{pr_info.owner}/{pr_info.repo}.git", str(repo_path)]
+    try:
+        repo_name = validate_repo_name(pr_info.repo)
+        owner = validate_repo_name(pr_info.owner)
+        repo_dir = _safe_repo_path(repo_name)
+    except RepoValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if not repo_dir.exists():
+        cmd = ["git", "clone", "--depth", "1",
+               f"https://github.com/{owner}/{repo_name}.git", str(repo_dir)]
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
         if result.returncode != 0:
             raise HTTPException(status_code=400, detail=f"Clone of {repo_name} failed: {result.stderr}")
-
-    _checkout_pr_head(repo_path, pr_info.number)
 
     try:
         diff = fetch_pr_diff(req.pr_url, req.github_token)
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail=f"Failed to fetch PR diff: {exc}") from exc
 
-    report = generate_report(diff, str(repo_path), settings)
+    try:
+        with PRWorktree(repo_dir, pr_info.number) as worktree:
+            report = generate_report(diff, str(worktree), settings)
+    except PRWorktreeError as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to check out PR head: {exc}") from exc
     return PRResponse(**report)
