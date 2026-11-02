@@ -14,7 +14,9 @@ client = TestClient(app)
 def _test_environment(monkeypatch, tmp_path):
     monkeypatch.setattr(web_main.settings, "api_token", "")
     monkeypatch.setattr(web_main.settings, "auth_password", "")
-    monkeypatch.setattr(web_main.settings, "repos_dir", str(tmp_path))
+    monkeypatch.setattr(web_main.settings, "repos_dir", str(tmp_path / "repos"))
+    monkeypatch.setattr(web_main.settings, "chroma_persist_dir", str(tmp_path / "chroma"))
+    monkeypatch.setattr(web_main, "_chat_index", None)
     with web_main._rate_lock:
         web_main._rate_hits.clear()
 
@@ -78,3 +80,68 @@ def test_analyze_rejects_invalid_branch(monkeypatch, tmp_path):
         json={"repo_url": "https://github.com/psf/requests", "branch": "--upload-pack=calc"},
     )
     assert resp.status_code == 400
+
+
+def _origin_result(origin: str):
+    class _Result:
+        returncode = 0
+        stdout = origin + "\n"
+        stderr = ""
+
+    return _Result()
+
+
+def test_analyze_rejects_existing_repo_with_different_origin(monkeypatch, tmp_path):
+    existing = tmp_path / "repos" / "demo"
+    existing.mkdir(parents=True)
+
+    def _fake_run(cmd, **kwargs):
+        assert cmd[:3] == ["git", "-C", str(existing)]
+        assert cmd[3:] == ["config", "--get", "remote.origin.url"]
+        return _origin_result("https://github.com/alice/demo.git")
+
+    monkeypatch.setattr(web_main.subprocess, "run", _fake_run)
+    resp = client.post(
+        "/repos/analyze",
+        json={"repo_url": "https://github.com/bob/demo"},
+    )
+    assert resp.status_code == 409
+    assert "alice/demo" in resp.json()["detail"]
+    assert "bob/demo" in resp.json()["detail"]
+
+
+def test_analyze_accepts_existing_repo_with_same_origin(monkeypatch, tmp_path):
+    existing = tmp_path / "repos" / "demo"
+    existing.mkdir(parents=True)
+
+    def _fake_run(cmd, **kwargs):
+        assert cmd[3:] == ["config", "--get", "remote.origin.url"]
+        return _origin_result("https://github.com/alice/demo.git")
+
+    monkeypatch.setattr(web_main.subprocess, "run", _fake_run)
+    monkeypatch.setattr(web_main, "_load_nodes_and_index", lambda name: ([], None, None))
+    monkeypatch.setattr(web_main, "_store_index", lambda *args: None)
+    resp = client.post(
+        "/repos/analyze",
+        json={"repo_url": "https://github.com/alice/demo"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["repo_name"] == "demo"
+
+
+def test_pr_analysis_rejects_existing_repo_with_different_origin(monkeypatch, tmp_path):
+    existing = tmp_path / "repos" / "demo"
+    existing.mkdir(parents=True)
+
+    def _fake_run(cmd, **kwargs):
+        assert cmd[3:] == ["config", "--get", "remote.origin.url"]
+        return _origin_result("https://github.com/alice/demo.git")
+
+    monkeypatch.setattr(web_main.subprocess, "run", _fake_run)
+    resp = client.post(
+        "/analysis/pr",
+        json={"pr_url": "https://github.com/bob/demo/pull/7"},
+    )
+    assert resp.status_code == 409
+    assert "alice/demo" in resp.json()["detail"]
+    assert "bob/demo" in resp.json()["detail"]

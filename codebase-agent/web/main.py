@@ -29,7 +29,8 @@ from web.models import (
 )
 from web.files import resolve_repo_file, slice_lines
 from web.validation import (
-    RepoValidationError, parse_repo_url, repo_path, validate_ref, validate_repo_name,
+    RepoValidationError, origin_matches, parse_repo_url, read_origin, repo_path, validate_ref,
+    validate_repo_name,
 )
 from web.store import ConversationStore
 from analysis.report import generate_report
@@ -42,13 +43,20 @@ logger = logging.getLogger("codebase-agent")
 
 settings = Settings.load()
 _history = ConversationStore(settings.history_db)
-_chat_index = ChatIndex(settings.chroma_persist_dir)
+_chat_index: ChatIndex | None = None
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 _MAX_VIEW_BYTES = 300_000
 _embedder: Embedder | None = None
 _indexes: dict[str, tuple[VectorStore, ASTIndex]] = {}
 _index_lock = Lock()
 _cache: dict[str, tuple[list, dict]] = {}
+
+
+def _get_chat_index() -> ChatIndex:
+    global _chat_index
+    if _chat_index is None:
+        _chat_index = ChatIndex(settings.chroma_persist_dir)
+    return _chat_index
 
 
 @asynccontextmanager
@@ -165,6 +173,23 @@ def _ensure_repo(repo_name: str) -> Path:
     return target
 
 
+def _reject_origin_mismatch(repo_dir: Path, requested_url: str) -> None:
+    existing = read_origin(repo_dir)
+    if existing is None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Repository '{repo_dir.name}' already exists but has no readable origin; delete it first.",
+        )
+    if not origin_matches(existing, requested_url):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Repository '{repo_dir.name}' is already used by {existing}; "
+                f"refusing to reuse it for {requested_url}. Delete it first or use a different name."
+            ),
+        )
+
+
 def _parse_nodes(repo_name: str) -> list:
     repo_path = _ensure_repo(repo_name)
     return parse_repo_cached(str(repo_path), settings.repo_cache_dir)
@@ -247,7 +272,9 @@ def analyze_repo(req: AnalyzeRequest):
     except RepoValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    if not repo_dir.exists():
+    if repo_dir.exists():
+        _reject_origin_mismatch(repo_dir, req.repo_url)
+    else:
         cmd = ["git", "clone", "--depth", "1"]
         if branch:
             cmd.extend(["--branch", branch])
@@ -314,7 +341,7 @@ def query_repo(repo_name: str, req: QueryRequest):
             if not cid:
                 continue
             try:
-                for m in _chat_index.query(cid, req.question, _embedder, k=4):
+                for m in _get_chat_index().query(cid, req.question, _embedder, k=4):
                     key = (m["role"], m["text"])
                     if key not in seen:
                         seen.add(key)
@@ -342,7 +369,7 @@ def query_repo(repo_name: str, req: QueryRequest):
             mid = _history.add_message(conv_id, role, text)
             if _embedder is not None:
                 try:
-                    _chat_index.add(conv_id, mid, role, text, _embedder)
+                    _get_chat_index().add(conv_id, mid, role, text, _embedder)
                 except Exception as exc:
                     logger.warning("chat index failed: %s", exc)
     return QueryResponse(answer=answer, repo_name=repo_name, conversation_id=conv_id)
@@ -489,7 +516,9 @@ def analyze_pr(req: PRRequest):
     except RepoValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    if not repo_dir.exists():
+    if repo_dir.exists():
+        _reject_origin_mismatch(repo_dir, f"https://github.com/{owner}/{repo_name}.git")
+    else:
         cmd = ["git", "clone", "--depth", "1",
                f"https://github.com/{owner}/{repo_name}.git", str(repo_dir)]
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)

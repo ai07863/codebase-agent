@@ -1,4 +1,5 @@
 import re
+import subprocess
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -60,3 +61,38 @@ def validate_ref(ref: str | None) -> str | None:
     if not _REF_RE.fullmatch(ref) or ".." in ref or "//" in ref:
         raise RepoValidationError("Branch name contains unsupported characters")
     return ref
+
+
+def _normalize_origin(url: str | None) -> tuple[str, str] | None:
+    raw = (url or "").strip()
+    if not raw:
+        return None
+    if raw.startswith("git@") and ":" in raw:
+        host, path = raw[4:].split(":", 1)
+        raw = f"https://{host}/{path}"
+    parsed = urlparse(raw)
+    host = (parsed.hostname or "").lower()
+    path = parsed.path.strip("/")
+    if path.endswith(".git"):
+        path = path[:-4]
+    if not host or not path:
+        return None
+    return host, path.rstrip("/").lower()
+
+
+def origin_matches(existing: str | None, requested: str | None) -> bool:
+    left = _normalize_origin(existing)
+    right = _normalize_origin(requested)
+    return left is not None and left == right
+
+
+def read_origin(repo_dir: str | Path) -> str | None:
+    result = subprocess.run(
+        ["git", "-C", str(repo_dir), "config", "--get", "remote.origin.url"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip() or None
