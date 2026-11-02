@@ -59,6 +59,7 @@ def test_basic_auth_still_challenges(monkeypatch):
 
 
 def test_basic_auth_accepts_configured_credentials(monkeypatch):
+    monkeypatch.setattr(web_main.settings, "auth_user", "admin")
     monkeypatch.setattr(web_main.settings, "auth_password", "secret")
     token = base64.b64encode(b"admin:secret").decode("ascii")
     resp = client.get("/repos", headers={"Authorization": f"Basic {token}"})
