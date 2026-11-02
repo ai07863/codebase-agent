@@ -1,0 +1,44 @@
+﻿import re
+from pathlib import Path
+from urllib.parse import urlparse
+
+
+class RepoValidationError(ValueError):
+    pass
+
+
+_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def parse_repo_url(url: str) -> str:
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise RepoValidationError("Only http(s) repository URLs are supported")
+    segments = [segment for segment in parsed.path.split("/") if segment]
+    if len(segments) != 2:
+        raise RepoValidationError("URL must be in the form https://host/owner/repository")
+    name = segments[-1]
+    if name.endswith(".git"):
+        name = name[:-4]
+    return validate_repo_name(name)
+
+
+def validate_repo_name(name: str) -> str:
+    if not isinstance(name, str):
+        raise RepoValidationError("Repository name must be a string")
+    candidate = name.strip()
+    if not candidate or candidate in (".", ".."):
+        raise RepoValidationError("Invalid repository name")
+    if candidate != name or not _NAME_RE.fullmatch(candidate):
+        raise RepoValidationError("Repository name contains unsupported characters")
+    if not any(char.isalnum() for char in candidate):
+        raise RepoValidationError("Repository name must contain a letter or digit")
+    return candidate
+
+
+def repo_path(repos_dir: str | Path, name: str) -> Path:
+    root = Path(repos_dir).resolve()
+    target = (root / validate_repo_name(name)).resolve()
+    if target.parent != root:
+        raise RepoValidationError("Repository path escapes the repositories directory")
+    return target
