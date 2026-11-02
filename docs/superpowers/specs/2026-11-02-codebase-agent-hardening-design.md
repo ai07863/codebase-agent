@@ -21,7 +21,7 @@ Out of scope:
 
 ## Known Limitation
 
-Repository directory names remain the last URL segment (for example `fastapi`), preserving existing data and API paths. Two owners with the same repository name still collide. The validation layer rejects unsafe names, but does not make same-name repositories unique.
+Repository directory names remain the last URL segment (for example `fastapi`), preserving existing data and API paths. Two owners with the same repository name cannot be stored at the same time; instead of silently reusing the wrong clone, the web API returns `409` and the CLI exits with an error when the existing directory has a different `origin`.
 
 ## Components
 

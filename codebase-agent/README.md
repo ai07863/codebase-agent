@@ -34,7 +34,8 @@ codebase-agent analyze https://github.com/psf/requests
 - **代码问答**：混合检索（向量 + BM25 + AST 名字匹配，RRF 融合）+ 项目结构地图；引用文件可点击查看源码；长函数按块索引。
 - **对话历史**：SQLite 持久化，左侧可折叠边栏，支持多轮追问（历史会带入模型）。
 - **依赖图**：基于 vis-network，四种视图（洋葱分层逐层展开 / 交互式 / 模块聚合 / 调用树）；点边显示关系说明。
-- **PR 分析**：拉取 GitHub PR（会切到 PR head 保证行号对齐），输出中文报告 + AI 总结（改了什么、影响、风险）。
+- **PR 分析**：拉取 GitHub PR，在独立 git worktree 中检出 PR head，不改动共享克隆；输出中文报告 + AI 总结（改了什么、影响、风险）。
+- **同名仓库保护**：仓库目录仍以仓库名保存；若同名目录的 `origin` 与本次请求不一致，Web API 返回 `409`，CLI 直接报错退出，不会静默复用错误仓库。
 - **Go 支持**：tree-sitter-python + tree-sitter-go，按语言映射节点类型。
 
 ## 配置（`.env`）
