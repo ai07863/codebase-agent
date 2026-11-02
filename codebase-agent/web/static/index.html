@@ -263,6 +263,7 @@ html, body { -webkit-text-size-adjust: 100%; }
   .chat-a img, .chat-a svg, .mermaid, .mermaid svg { max-width: 100% !important; height: auto; }
 }
 </style>
+<script src="/ui/vendor/dompurify.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
 <link rel="stylesheet" href="/ui/vendor/vis-network.min.css">
@@ -412,7 +413,7 @@ html, body { -webkit-text-size-adjust: 100%; }
 
 <script>
 const API = window.location.origin;
-if (window.mermaid) { mermaid.initialize({ startOnLoad: false, theme: 'dark' }); }
+if (window.mermaid) { mermaid.initialize({ startOnLoad: false, theme: 'dark', securityLevel: 'strict' }); }
 
 function switchTab(name) {
   const target = document.getElementById('tab-' + name);
@@ -488,11 +489,20 @@ async function loadRepos() {
   }
 }
 
+function escapeHtml(text) {
+  return String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
 function sanitizeHtml(html) {
-  const tpl = document.createElement('template');
-  tpl.innerHTML = html;
-  tpl.content.querySelectorAll('script').forEach(s => s.remove());
-  return tpl.innerHTML;
+  if (!window.DOMPurify) return escapeHtml(html);
+  try {
+    return DOMPurify.sanitize(html, {
+      USE_PROFILES: { html: true, svg: true, svgFilters: true }
+    });
+  } catch (e) {
+    console.error('sanitize failed', e);
+    return escapeHtml(html);
+  }
 }
 
 function renderAnswer(md) {
@@ -515,7 +525,7 @@ async function renderMermaidBlocks(container) {
       const holder = document.createElement('div');
       holder.className = 'mermaid mermaid-clickable';
       holder.title = '点击放大 / 独立查看';
-      holder.innerHTML = svg;
+      holder.innerHTML = sanitizeHtml(svg);
       holder.addEventListener('click', () => openDiagram(src));
       code.parentElement.replaceWith(holder);
     } catch (e) { console.error('mermaid render failed', e); }
@@ -534,7 +544,7 @@ async function openDiagram(src) {
   diagramSvg = null;
   try {
     const { svg } = await mermaid.render('diagram-' + Date.now(), src);
-    body.innerHTML = svg;
+    body.innerHTML = sanitizeHtml(svg);
     diagramSvg = body.querySelector('svg');
     const vb = diagramSvg.viewBox && diagramSvg.viewBox.baseVal;
     diagramBase = { w: (vb && vb.width) || 800, h: (vb && vb.height) || 600 };
