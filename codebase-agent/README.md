@@ -88,7 +88,18 @@ pip install -e ".[dev]"
 pytest                 # 全部（含会下载 embedding 模型的 slow 测试）
 pytest -m "not slow"   # 快速测试（CI 使用）
 python evaluation/benchmark.py fastapi --min-hit-rate 0.6   # 检索回归门槛
+python evaluation/ci_benchmark.py --min-hit-rate 0.8        # 离线冒烟回归（CI 使用，无需下载模型）
 ```
+
+## 离线检索冒烟评测
+
+CI 会运行固定语料的 AST/BM25 冒烟评测，不需要下载 embedding 模型：
+
+```bash
+python evaluation/ci_benchmark.py --min-hit-rate 0.8
+```
+
+低于门槛时命令返回非零码，适合作为合并前检查。
 
 ## 指标与反馈
 

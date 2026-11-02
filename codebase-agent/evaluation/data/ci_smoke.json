@@ -1,0 +1,77 @@
+{
+  "nodes": [
+    {
+      "node_id": "app:create_app:1",
+      "type": "function",
+      "name": "create_app",
+      "file_path": "app.py",
+      "start_line": 1,
+      "end_line": 12,
+      "signature": "def create_app():",
+      "docstring": "Build and configure the FastAPI application",
+      "calls": [
+        "load_routes",
+        "configure_middleware"
+      ],
+      "body": "def create_app():\n    app = load_routes()\n    configure_middleware(app)\n    return app"
+    },
+    {
+      "node_id": "routes:load_routes:1",
+      "type": "function",
+      "name": "load_routes",
+      "file_path": "routes.py",
+      "start_line": 1,
+      "end_line": 8,
+      "signature": "def load_routes():",
+      "docstring": "Register HTTP routes and route handlers",
+      "calls": [],
+      "body": "def load_routes():\n    return ROUTES"
+    },
+    {
+      "node_id": "auth:verify_token:1",
+      "type": "function",
+      "name": "verify_token",
+      "file_path": "auth.py",
+      "start_line": 1,
+      "end_line": 10,
+      "signature": "def verify_token(token):",
+      "docstring": "Verify an access token and return claims",
+      "calls": [],
+      "body": "def verify_token(token):\n    return decode(token)"
+    },
+    {
+      "node_id": "store:save_message:1",
+      "type": "function",
+      "name": "save_message",
+      "file_path": "store.py",
+      "start_line": 1,
+      "end_line": 9,
+      "signature": "def save_message(message):",
+      "docstring": "Persist chat messages to SQLite",
+      "calls": [],
+      "body": "def save_message(message):\n    conn.execute(INSERT, message)"
+    }
+  ],
+  "cases": [
+    {
+      "question": "where is create_app defined",
+      "source_file": "app.py"
+    },
+    {
+      "question": "how are routes registered",
+      "source_file": "routes.py"
+    },
+    {
+      "question": "how is an access token verified",
+      "source_file": "auth.py"
+    },
+    {
+      "question": "where are chat messages persisted",
+      "source_file": "store.py"
+    },
+    {
+      "question": "load_routes",
+      "source_file": "routes.py"
+    }
+  ]
+}

@@ -27,4 +27,7 @@ jobs:
         run: python -m compileall -q cli config code_parser embedding retrieval cache agent web analysis evaluation scripts
 
       - name: Fast unit tests
-        run: pytest -q -m "not slow"
+        run: pytest -q -m "not slow" --ignore=data --ignore=.pytest_cache
+
+      - name: Retrieval smoke gate
+        run: python evaluation/ci_benchmark.py --min-hit-rate 0.8

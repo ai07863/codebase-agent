@@ -28,9 +28,13 @@ from web.models import (
     FeedbackRequest,
 )
 from web.files import resolve_repo_file, slice_lines
+from web.validation import (
+    RepoValidationError, parse_repo_url, repo_path, validate_ref, validate_repo_name,
+)
 from web.store import ConversationStore
 from analysis.report import generate_report
 from analysis.pr_diff import fetch_pr_diff, parse_github_url
+from analysis.pr_checkout import PRWorktree, PRWorktreeError
 
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -147,11 +151,18 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
 app.mount("/ui", StaticFiles(directory=str(_STATIC_DIR), html=True), name="static")
 
 
+def _safe_repo_path(repo_name: str) -> Path:
+    try:
+        return repo_path(settings.repos_dir, repo_name)
+    except RepoValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 def _ensure_repo(repo_name: str) -> Path:
-    repo_path = Path(settings.repos_dir) / repo_name
-    if not repo_path.exists():
+    target = _safe_repo_path(repo_name)
+    if not target.exists():
         raise HTTPException(status_code=404, detail=f"Repository '{repo_name}' not found. Analyze it first.")
-    return repo_path
+    return target
 
 
 def _parse_nodes(repo_name: str) -> list:
@@ -229,16 +240,18 @@ def health():
 def analyze_repo(req: AnalyzeRequest):
     repos_dir = Path(settings.repos_dir)
     repos_dir.mkdir(parents=True, exist_ok=True)
-    repo_name = req.repo_url.rstrip("/").split("/")[-1]
-    if repo_name.endswith(".git"):
-        repo_name = repo_name[:-4]
-    repo_path = repos_dir / repo_name
+    try:
+        repo_name = parse_repo_url(req.repo_url)
+        repo_dir = repo_path(repos_dir, repo_name)
+        branch = validate_ref(req.branch)
+    except RepoValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    if not repo_path.exists():
+    if not repo_dir.exists():
         cmd = ["git", "clone", "--depth", "1"]
-        if req.branch:
-            cmd.extend(["--branch", req.branch])
-        cmd.extend([req.repo_url, str(repo_path)])
+        if branch:
+            cmd.extend(["--branch", branch])
+        cmd.extend(["--", req.repo_url, str(repo_dir)])
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
         if result.returncode != 0:
             raise HTTPException(status_code=400, detail=f"Clone failed: {result.stderr}")
@@ -258,15 +271,20 @@ def list_repos():
         known_counts = {name: len(nodes) for name, (nodes, _) in _cache.items()}
     results = []
     for d in repos_dir.iterdir():
-        if d.is_dir():
-            results.append(RepoInfo(name=d.name, analyzed=True, nodes_count=known_counts.get(d.name)))
+        if not d.is_dir():
+            continue
+        try:
+            name = validate_repo_name(d.name)
+        except RepoValidationError:
+            continue
+        results.append(RepoInfo(name=name, analyzed=True, nodes_count=known_counts.get(name)))
     return results
 
 
 @app.get("/repos/{repo_name}/status", response_model=RepoInfo)
 def repo_status(repo_name: str):
-    repo_path = Path(settings.repos_dir) / repo_name
-    if not repo_path.exists():
+    target = _safe_repo_path(repo_name)
+    if not target.exists():
         return RepoInfo(name=repo_name, analyzed=False)
     nodes, _ = _get_cached(repo_name)
     return RepoInfo(name=repo_name, analyzed=True, nodes_count=len(nodes))
@@ -408,7 +426,7 @@ def delete_conversation(conv_id: str):
 
 @app.delete("/repos/{repo_name}")
 def delete_repo(repo_name: str):
-    repo_path = Path(settings.repos_dir) / repo_name
+    target = _safe_repo_path(repo_name)
     with _index_lock:
         _indexes.pop(repo_name, None)
         _cache.pop(repo_name, None)
@@ -418,8 +436,8 @@ def delete_repo(repo_name: str):
         )
     except Exception as exc:
         logger.warning("删除集合失败：%s", exc)
-    if repo_path.exists():
-        shutil.rmtree(repo_path, ignore_errors=True)
+    if target.exists():
+        shutil.rmtree(target, ignore_errors=True)
     return {"status": "deleted", "repo": repo_name}
 
 
@@ -458,42 +476,34 @@ def get_graph(repo_name: str):
     return data
 
 
-def _checkout_pr_head(repo_path: Path, pr_number: int) -> None:
-    """Fetch the PR head so diff line numbers match the parsed source."""
-    try:
-        fetch = subprocess.run(
-            ["git", "-C", str(repo_path), "fetch", "--depth", "1", "origin", f"pull/{pr_number}/head"],
-            capture_output=True, text=True, timeout=180,
-        )
-        if fetch.returncode == 0:
-            subprocess.run(["git", "-C", str(repo_path), "checkout", "-f", "FETCH_HEAD"],
-                           capture_output=True, text=True, timeout=60)
-        else:
-            logger.warning("fetch PR head failed: %s", fetch.stderr)
-    except Exception as exc:
-        logger.warning("checkout PR head failed: %s", exc)
-
-
 @app.post("/analysis/pr", response_model=PRResponse)
 def analyze_pr(req: PRRequest):
     pr_info = parse_github_url(req.pr_url)
     if not pr_info:
         raise HTTPException(status_code=400, detail=f"Invalid PR URL: {req.pr_url}")
 
-    repo_name = pr_info.repo
-    repo_path = Path(settings.repos_dir) / repo_name
-    if not repo_path.exists():
-        cmd = ["git", "clone", "--depth", "1", f"https://github.com/{pr_info.owner}/{pr_info.repo}.git", str(repo_path)]
+    try:
+        repo_name = validate_repo_name(pr_info.repo)
+        owner = validate_repo_name(pr_info.owner)
+        repo_dir = _safe_repo_path(repo_name)
+    except RepoValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if not repo_dir.exists():
+        cmd = ["git", "clone", "--depth", "1",
+               f"https://github.com/{owner}/{repo_name}.git", str(repo_dir)]
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
         if result.returncode != 0:
             raise HTTPException(status_code=400, detail=f"Clone of {repo_name} failed: {result.stderr}")
-
-    _checkout_pr_head(repo_path, pr_info.number)
 
     try:
         diff = fetch_pr_diff(req.pr_url, req.github_token)
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail=f"Failed to fetch PR diff: {exc}") from exc
 
-    report = generate_report(diff, str(repo_path), settings)
+    try:
+        with PRWorktree(repo_dir, pr_info.number) as worktree:
+            report = generate_report(diff, str(worktree), settings)
+    except PRWorktreeError as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to check out PR head: {exc}") from exc
     return PRResponse(**report)
