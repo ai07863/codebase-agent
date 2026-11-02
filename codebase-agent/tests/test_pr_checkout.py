@@ -45,3 +45,16 @@ def test_pr_worktree_raises_for_missing_pr(tmp_path: Path):
     with pytest.raises(PRWorktreeError):
         with PRWorktree(shared, 999):
             pass
+
+
+def test_pr_worktree_uses_private_ref_and_cleans_it_up(tmp_path: Path):
+    shared = _make_repo(tmp_path)
+    ref = "refs/codebase-agent/pr-7"
+    with PRWorktree(shared, 7):
+        assert _git(shared, "rev-parse", "--verify", ref)
+    missing = subprocess.run(
+        ["git", "-C", str(shared), "rev-parse", "--verify", ref],
+        capture_output=True,
+        text=True,
+    )
+    assert missing.returncode != 0
