@@ -8,6 +8,11 @@ from pathlib import Path
 from code_parser.ast_parser import CodeNode
 from retrieval.ast_index import ASTIndex
 
+try:
+    from evaluation.matching import path_matches
+except ModuleNotFoundError:  # running as a script: python evaluation/ci_benchmark.py
+    from matching import path_matches
+
 
 def load_dataset(path: str | Path) -> dict:
     return json.loads(Path(path).read_text(encoding="utf-8"))
@@ -29,7 +34,7 @@ def evaluate(raw_nodes: list[dict], cases: list[dict], k: int = 3) -> dict:
         for result in list(ast_index.search_by_name(question)) + list(ast_index.bm25.search(question, k)):
             merged.setdefault(result.node_id, result)
         ranked = list(merged.values())[:k]
-        hit = any(result.file_path.replace("\\", "/") == expected for result in ranked)
+        hit = any(path_matches(expected, result.file_path) for result in ranked)
         hits += 1 if hit else 0
         details.append({
             "question": question,

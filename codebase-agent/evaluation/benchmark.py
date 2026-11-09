@@ -11,6 +11,11 @@ from retrieval.vector_store import VectorStore
 from retrieval.ast_index import ASTIndex
 from retrieval.hybrid_search import hybrid_search
 
+try:
+    from evaluation.matching import path_matches
+except ModuleNotFoundError:  # running as a script: python evaluation/benchmark.py
+    from matching import path_matches
+
 
 def load_benchmark(name: str) -> list[dict]:
     path = Path(__file__).parent / "data" / f"{name}_qa.json"
@@ -35,7 +40,7 @@ def evaluate_retrieval(repo_path: str, benchmark: list[dict], embedder: Embedder
         results = hybrid_search(item["question"], vector_store, ast_index, embedder, k=k)
         elapsed_ms = (time.perf_counter() - started) * 1000
         latencies.append(elapsed_ms)
-        hit = any(item["source_file"] in r.file_path for r in results)
+        hit = any(path_matches(item["source_file"], r.file_path) for r in results)
         if hit:
             hits += 1
         details.append({

@@ -1,5 +1,7 @@
+import hashlib
 import logging
 import re
+import subprocess
 import time
 from pathlib import Path
 from openai import (
@@ -41,6 +43,11 @@ _STOP_WORDS = {
 }
 
 _MAX_SNIPPET_LINES = 80
+
+# Cache key versioning: bump _CACHE_SCHEMA on layout changes and _PROMPT_VERSION
+# whenever _SYSTEM_PROMPT (or the message layout) changes, so old answers are not reused.
+_CACHE_SCHEMA = "v3"
+_PROMPT_VERSION = "p1"
 
 
 def _identifiers(query: str) -> list[str]:
@@ -179,6 +186,36 @@ def _fallback_answer(results: list[SearchResult], exc: Exception) -> str:
     )
 
 
+def _repo_revision(repo_path: str) -> str:
+    try:
+        out = subprocess.run(
+            ["git", "-C", repo_path, "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=3,
+        )
+        if out.returncode == 0 and out.stdout.strip():
+            return out.stdout.strip()
+    except Exception:
+        pass
+    try:
+        return f"mtime:{int(Path(repo_path).stat().st_mtime)}"
+    except OSError:
+        return "unknown"
+
+
+def _cache_key(repo_name: str, repo_path: str, query: str, settings: Settings,
+               history: list[dict] | None, recall: list[dict] | None) -> str:
+    context = "|".join(
+        f"{m.get('role', '')}:{m.get('content') or m.get('text') or ''}"
+        for m in list(history or []) + list(recall or [])
+    )
+    signature = "|".join([
+        _CACHE_SCHEMA, _PROMPT_VERSION, settings.llm_model,
+        settings.embedding_model, repo_name, _repo_revision(repo_path), context,
+    ])
+    digest = hashlib.sha1(signature.encode("utf-8")).hexdigest()[:20]
+    return f"qa:{digest}:{query}"
+
+
 def _open_cache(settings: Settings) -> Cache | None:
     try:
         return Cache(host=settings.redis_host, port=settings.redis_port)
@@ -211,9 +248,8 @@ def process_query(query: str, repo_path: str, vector_store: VectorStore,
                   trace: dict | None = None) -> str:
     trace = trace if trace is not None else {}
     repo_name = repo_path.rstrip("/\\").split("/")[-1].split("\\")[-1]
-    cache_key = f"qa:v2:{repo_name}:{query}"
-
     cache = _open_cache(settings)
+    cache_key = _cache_key(repo_name, repo_path, query, settings, history, recall) if cache else ""
     try:
         cached = _cache_get(cache, cache_key)
         if cached:
