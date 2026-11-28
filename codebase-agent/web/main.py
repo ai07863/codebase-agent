@@ -1,27 +1,29 @@
 import base64
+import json
 import logging
 import secrets
 import shutil
 import subprocess
 import time
 import traceback
+import uuid
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Thread
 from contextlib import asynccontextmanager
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from config.settings import Settings
 from code_parser.ast_parser import parse_repo
-from code_parser.repo_cache import parse_repo_cached
+from code_parser.repo_cache import parse_repo_cached, remove_repo_cache
 from code_parser.relationship import build_call_graph, graph_data, file_level_edges
 from embedding.embedder import Embedder
 from retrieval.vector_store import VectorStore
 from retrieval.ast_index import ASTIndex
 from retrieval.chat_index import ChatIndex
-from agent.react_loop import process_query
+from agent.react_loop import process_query, process_query_stream
 from web.models import (
     AnalyzeRequest, AnalyzeResponse, QueryRequest, QueryResponse, RepoInfo,
     PRRequest, PRResponse, FileView, Conversation, ConversationInfo, CreateConversationRequest,
@@ -50,6 +52,25 @@ _embedder: Embedder | None = None
 _indexes: dict[str, tuple[VectorStore, ASTIndex]] = {}
 _index_lock = Lock()
 _cache: dict[str, tuple[list, dict]] = {}
+_repo_locks_guard = Lock()
+_repo_locks: dict[str, Lock] = {}
+_tasks_lock = Lock()
+_tasks: dict[str, dict] = {}
+_MAX_TASKS = 100
+
+
+def _get_repo_lock(repo_name: str) -> Lock:
+    with _repo_locks_guard:
+        lock = _repo_locks.get(repo_name)
+        if lock is None:
+            lock = Lock()
+            _repo_locks[repo_name] = lock
+        return lock
+
+
+def _allowed_hosts() -> set[str] | None:
+    hosts = {h.strip().lower() for h in settings.allowed_git_hosts.split(",") if h.strip()}
+    return hosts or None
 
 
 def _get_chat_index() -> ChatIndex:
@@ -116,14 +137,19 @@ async def _auth_middleware(request: Request, call_next):
 
 
 _RATE_WINDOW = 60.0
+_RATE_MAX_KEYS = 512
 _rate_hits: dict[str, list[float]] = {}
 _rate_lock = Lock()
+_LOCAL_PROXIES = {"127.0.0.1", "::1"}
 
 
 def _client_key(request: Request) -> str:
-    return request.headers.get("cf-connecting-ip") or (
-        request.client.host if request.client else "unknown"
-    )
+    peer = request.client.host if request.client else "unknown"
+    if settings.trust_proxy_headers or peer in _LOCAL_PROXIES:
+        forwarded = request.headers.get("cf-connecting-ip")
+        if forwarded:
+            return forwarded.strip()
+    return peer
 
 
 def _rate_limited(key: str) -> bool:
@@ -131,9 +157,13 @@ def _rate_limited(key: str) -> bool:
     if limit <= 0:
         return False
     now = time.time()
+    cutoff = now - _RATE_WINDOW
     with _rate_lock:
+        if len(_rate_hits) > _RATE_MAX_KEYS:
+            stale = [k for k, ts in _rate_hits.items() if not ts or ts[-1] <= cutoff]
+            for k in stale:
+                _rate_hits.pop(k, None)
         hits = _rate_hits.setdefault(key, [])
-        cutoff = now - _RATE_WINDOW
         hits[:] = [t for t in hits if t > cutoff]
         if len(hits) >= limit:
             return True
@@ -261,32 +291,132 @@ def health():
     return {"status": "ok"}
 
 
-@app.post("/repos/analyze", response_model=AnalyzeResponse)
-def analyze_repo(req: AnalyzeRequest):
+def _refresh_repo(repo_dir: Path, branch: str | None) -> None:
+    if branch:
+        fetch = subprocess.run(
+            ["git", "-C", str(repo_dir), "fetch", "--depth", "1", "origin", branch],
+            capture_output=True, text=True, timeout=180,
+        )
+        if fetch.returncode != 0:
+            raise HTTPException(status_code=400, detail=f"Fetch branch '{branch}' failed: {fetch.stderr}")
+        checkout = subprocess.run(
+            ["git", "-C", str(repo_dir), "checkout", "-B", branch, "FETCH_HEAD"],
+            capture_output=True, text=True, timeout=60,
+        )
+        if checkout.returncode != 0:
+            raise HTTPException(status_code=400, detail=f"Checkout branch '{branch}' failed: {checkout.stderr}")
+    else:
+        pull = subprocess.run(
+            ["git", "-C", str(repo_dir), "pull", "--ff-only"],
+            capture_output=True, text=True, timeout=180,
+        )
+        if pull.returncode != 0:
+            raise HTTPException(status_code=400, detail=f"Refresh failed: {pull.stderr}")
+
+
+def _analyze_repo_sync(req: AnalyzeRequest) -> AnalyzeResponse:
     repos_dir = Path(settings.repos_dir)
     repos_dir.mkdir(parents=True, exist_ok=True)
     try:
-        repo_name = parse_repo_url(req.repo_url)
+        repo_name = parse_repo_url(req.repo_url, allowed_hosts=_allowed_hosts())
         repo_dir = repo_path(repos_dir, repo_name)
         branch = validate_ref(req.branch)
     except RepoValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    if repo_dir.exists():
-        _reject_origin_mismatch(repo_dir, req.repo_url)
-    else:
-        cmd = ["git", "clone", "--depth", "1"]
-        if branch:
-            cmd.extend(["--branch", branch])
-        cmd.extend(["--", req.repo_url, str(repo_dir)])
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-        if result.returncode != 0:
-            raise HTTPException(status_code=400, detail=f"Clone failed: {result.stderr}")
+    with _get_repo_lock(repo_name):
+        if repo_dir.exists():
+            _reject_origin_mismatch(repo_dir, req.repo_url)
+            if req.refresh or branch:
+                _refresh_repo(repo_dir, branch)
+                with _index_lock:
+                    _indexes.pop(repo_name, None)
+                    _cache.pop(repo_name, None)
+        else:
+            cmd = ["git", "clone", "--depth", "1"]
+            if branch:
+                cmd.extend(["--branch", branch])
+            cmd.extend(["--", req.repo_url, str(repo_dir)])
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            if result.returncode != 0:
+                raise HTTPException(status_code=400, detail=f"Clone failed: {result.stderr}")
 
-    nodes, vector_store, ast_index = _load_nodes_and_index(repo_name)
-    _store_index(repo_name, nodes, vector_store, ast_index)
+        nodes, vector_store, ast_index = _load_nodes_and_index(repo_name)
+        _store_index(repo_name, nodes, vector_store, ast_index)
 
     return AnalyzeResponse(repo_name=repo_name, nodes_count=len(nodes), status="analyzed")
+
+
+@app.post("/repos/analyze", response_model=AnalyzeResponse)
+def analyze_repo(req: AnalyzeRequest):
+    return _analyze_repo_sync(req)
+
+
+def _run_analyze_task(task_id: str, req: AnalyzeRequest) -> None:
+    with _tasks_lock:
+        if task_id in _tasks:
+            _tasks[task_id]["status"] = "running"
+    try:
+        res = _analyze_repo_sync(req)
+        with _tasks_lock:
+            if task_id in _tasks:
+                _tasks[task_id].update({
+                    "status": "done",
+                    "result": res.model_dump(),
+                    "finished_at": time.time(),
+                })
+    except HTTPException as exc:
+        with _tasks_lock:
+            if task_id in _tasks:
+                _tasks[task_id].update({
+                    "status": "failed",
+                    "error": str(exc.detail),
+                    "status_code": exc.status_code,
+                    "finished_at": time.time(),
+                })
+    except Exception as exc:
+        with _tasks_lock:
+            if task_id in _tasks:
+                _tasks[task_id].update({
+                    "status": "failed",
+                    "error": str(exc),
+                    "status_code": 500,
+                    "finished_at": time.time(),
+                })
+
+
+@app.post("/repos/analyze/async")
+def analyze_repo_async(req: AnalyzeRequest):
+    try:
+        repo_name = parse_repo_url(req.repo_url, allowed_hosts=_allowed_hosts())
+        validate_ref(req.branch)
+    except RepoValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    task_id = uuid.uuid4().hex
+    with _tasks_lock:
+        while len(_tasks) >= _MAX_TASKS:
+            oldest = next(iter(_tasks))
+            _tasks.pop(oldest, None)
+        _tasks[task_id] = {
+            "task_id": task_id,
+            "repo_name": repo_name,
+            "status": "queued",
+            "created_at": time.time(),
+            "result": None,
+            "error": None,
+        }
+    Thread(target=_run_analyze_task, args=(task_id, req), daemon=True).start()
+    return {"task_id": task_id, "repo_name": repo_name, "status": "queued"}
+
+
+@app.get("/tasks/{task_id}")
+def get_task(task_id: str):
+    with _tasks_lock:
+        task = _tasks.get(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="Task not found")
+        return dict(task)
 
 
 @app.get("/repos", response_model=list[RepoInfo])
@@ -317,13 +447,9 @@ def repo_status(repo_name: str):
     return RepoInfo(name=repo_name, analyzed=True, nodes_count=len(nodes))
 
 
-@app.post("/repos/{repo_name}/query", response_model=QueryResponse)
-def query_repo(repo_name: str, req: QueryRequest):
-    repo_path = _ensure_repo(repo_name)
-    vector_store, ast_index = _load_indexes(repo_name)
+def _load_query_history(req: QueryRequest) -> tuple[list[dict], list[dict]]:
     conv_id = req.conversation_id
     history = []
-    # optional shared context (e.g. the "overview" pane feeding the "detail" pane)
     if req.context_conversation_id:
         ctx = _history.get(req.context_conversation_id)
         if ctx:
@@ -333,7 +459,6 @@ def query_repo(repo_name: str, req: QueryRequest):
         if conv:
             history.extend({"role": m["role"], "content": m["content"]} for m in conv["messages"][-6:])
 
-    # RAG over chat: retrieve older messages relevant to this question
     recall = []
     if _embedder is not None:
         seen = {(m["role"], m["content"]) for m in history}
@@ -349,6 +474,27 @@ def query_repo(repo_name: str, req: QueryRequest):
             except Exception as exc:
                 logger.warning("chat recall failed: %s", exc)
         recall = recall[:5]
+    return history, recall
+
+
+def _persist_turn(conv_id: str | None, question: str, answer: str) -> None:
+    if not conv_id:
+        return
+    for role, text in (("user", question), ("assistant", answer)):
+        mid = _history.add_message(conv_id, role, text)
+        if _embedder is not None:
+            try:
+                _get_chat_index().add(conv_id, mid, role, text, _embedder)
+            except Exception as exc:
+                logger.warning("chat index failed: %s", exc)
+
+
+@app.post("/repos/{repo_name}/query", response_model=QueryResponse)
+def query_repo(repo_name: str, req: QueryRequest):
+    repo_path = _ensure_repo(repo_name)
+    vector_store, ast_index = _load_indexes(repo_name)
+    conv_id = req.conversation_id
+    history, recall = _load_query_history(req)
 
     trace = {
         "repo": repo_name,
@@ -356,23 +502,68 @@ def query_repo(repo_name: str, req: QueryRequest):
         "context_conversation_id": req.context_conversation_id,
         "question": req.question,
     }
+    trace_id: int | None = None
     try:
         answer = process_query(req.question, str(repo_path), vector_store, ast_index, _embedder,
                                settings, history=history, recall=recall, trace=trace)
     finally:
         try:
-            _history.add_trace(trace)
+            trace_id = _history.add_trace(trace)
         except Exception as exc:
             logger.warning("trace store failed: %s", exc)
-    if conv_id:
-        for role, text in (("user", req.question), ("assistant", answer)):
-            mid = _history.add_message(conv_id, role, text)
-            if _embedder is not None:
-                try:
-                    _get_chat_index().add(conv_id, mid, role, text, _embedder)
-                except Exception as exc:
-                    logger.warning("chat index failed: %s", exc)
-    return QueryResponse(answer=answer, repo_name=repo_name, conversation_id=conv_id)
+    _persist_turn(conv_id, req.question, answer)
+    return QueryResponse(answer=answer, repo_name=repo_name, conversation_id=conv_id, trace_id=trace_id)
+
+
+@app.post("/repos/{repo_name}/query/stream")
+def query_repo_stream(repo_name: str, req: QueryRequest):
+    repo_path = _ensure_repo(repo_name)
+    vector_store, ast_index = _load_indexes(repo_name)
+    conv_id = req.conversation_id
+    history, recall = _load_query_history(req)
+
+    trace = {
+        "repo": repo_name,
+        "conversation_id": conv_id,
+        "context_conversation_id": req.context_conversation_id,
+        "question": req.question,
+    }
+
+    def event_gen():
+        collected: list[str] = []
+        trace_id: int | None = None
+        try:
+            for chunk in process_query_stream(
+                req.question, str(repo_path), vector_store, ast_index, _embedder,
+                settings, history=history, recall=recall, trace=trace,
+            ):
+                collected.append(chunk)
+                payload = json.dumps({"type": "chunk", "content": chunk}, ensure_ascii=False)
+                yield f"data: {payload}\n\n"
+        except Exception as exc:
+            err_payload = json.dumps({"type": "error", "detail": str(exc)}, ensure_ascii=False)
+            yield f"data: {err_payload}\n\n"
+        finally:
+            try:
+                trace_id = _history.add_trace(trace)
+            except Exception as exc:
+                logger.warning("trace store failed: %s", exc)
+            answer = "".join(collected)
+            if answer:
+                _persist_turn(conv_id, req.question, answer)
+        done_payload = json.dumps({
+            "type": "done",
+            "repo_name": repo_name,
+            "conversation_id": conv_id,
+            "trace_id": trace_id,
+        }, ensure_ascii=False)
+        yield f"data: {done_payload}\n\n"
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/conversations", response_model=list[ConversationInfo])
@@ -448,23 +639,35 @@ def get_conversation(conv_id: str):
 @app.delete("/conversations/{conv_id}")
 def delete_conversation(conv_id: str):
     _history.delete(conv_id)
+    try:
+        _get_chat_index().delete(conv_id)
+    except Exception as exc:
+        logger.warning("删除对话向量集合失败：%s", exc)
     return {"status": "deleted"}
 
 
 @app.delete("/repos/{repo_name}")
 def delete_repo(repo_name: str):
     target = _safe_repo_path(repo_name)
-    with _index_lock:
-        _indexes.pop(repo_name, None)
-        _cache.pop(repo_name, None)
-    try:
-        VectorStore(repo_name=repo_name, persist_dir=settings.chroma_persist_dir).client.delete_collection(
-            f"code_nodes_{repo_name}"
-        )
-    except Exception as exc:
-        logger.warning("删除集合失败：%s", exc)
-    if target.exists():
-        shutil.rmtree(target, ignore_errors=True)
+    with _get_repo_lock(repo_name):
+        with _index_lock:
+            _indexes.pop(repo_name, None)
+            _cache.pop(repo_name, None)
+        try:
+            VectorStore(repo_name=repo_name, persist_dir=settings.chroma_persist_dir).client.delete_collection(
+                f"code_nodes_{repo_name}"
+            )
+        except Exception as exc:
+            logger.warning("删除集合失败：%s", exc)
+        remove_repo_cache(target, settings.repo_cache_dir)
+        try:
+            conv_ids = _history.delete_by_repo(repo_name)
+            for cid in conv_ids:
+                _get_chat_index().delete(cid)
+        except Exception as exc:
+            logger.warning("清理关联对话失败：%s", exc)
+        if target.exists():
+            shutil.rmtree(target, ignore_errors=True)
     return {"status": "deleted", "repo": repo_name}
 
 
@@ -532,7 +735,7 @@ def analyze_pr(req: PRRequest):
 
     try:
         with PRWorktree(repo_dir, pr_info.number) as worktree:
-            report = generate_report(diff, str(worktree), settings)
+            report = generate_report(diff, str(worktree), settings, base_repo_path=str(repo_dir))
     except PRWorktreeError as exc:
         raise HTTPException(status_code=502, detail=f"Failed to check out PR head: {exc}") from exc
     return PRResponse(**report)

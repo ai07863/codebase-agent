@@ -1,7 +1,7 @@
 {
   "nodes": [
     {
-      "node_id": "app:create_app:1",
+      "node_id": "app.py:create_app:1",
       "type": "function",
       "name": "create_app",
       "file_path": "app.py",
@@ -16,22 +16,22 @@
       "body": "def create_app():\n    app = load_routes()\n    configure_middleware(app)\n    return app"
     },
     {
-      "node_id": "routes:load_routes:1",
+      "node_id": "routes.py:load_routes:1",
       "type": "function",
       "name": "load_routes",
       "file_path": "routes.py",
       "start_line": 1,
       "end_line": 8,
-      "signature": "def load_routes():",
+      "signature": "@app.get('/health') def load_routes():",
       "docstring": "Register HTTP routes and route handlers",
       "calls": [],
-      "body": "def load_routes():\n    return ROUTES"
+      "body": "@app.get('/health')\ndef load_routes():\n    return ROUTES"
     },
     {
-      "node_id": "auth:verify_token:1",
+      "node_id": "auth/middleware.py:verify_token:1",
       "type": "function",
       "name": "verify_token",
-      "file_path": "auth.py",
+      "file_path": "auth/middleware.py",
       "start_line": 1,
       "end_line": 10,
       "signature": "def verify_token(token):",
@@ -40,16 +40,67 @@
       "body": "def verify_token(token):\n    return decode(token)"
     },
     {
-      "node_id": "store:save_message:1",
-      "type": "function",
+      "node_id": "storage/store.py:save_message:1",
+      "type": "method",
       "name": "save_message",
-      "file_path": "store.py",
+      "parent_class": "MessageStore",
+      "file_path": "storage/store.py",
       "start_line": 1,
       "end_line": 9,
-      "signature": "def save_message(message):",
+      "signature": "def save_message(self, message):",
       "docstring": "Persist chat messages to SQLite",
       "calls": [],
-      "body": "def save_message(message):\n    conn.execute(INSERT, message)"
+      "body": "def save_message(self, message):\n    conn.execute(INSERT, message)"
+    },
+    {
+      "node_id": "cache/limiter.py:check_rate_limit:1",
+      "type": "function",
+      "name": "check_rate_limit",
+      "file_path": "cache/limiter.py",
+      "start_line": 1,
+      "end_line": 15,
+      "signature": "def check_rate_limit(client_ip: str) -> bool:",
+      "docstring": "滑动窗口限流检查，超过每分钟上限返回 True",
+      "calls": [],
+      "body": "def check_rate_limit(client_ip: str) -> bool:\n    return count > limit"
+    },
+    {
+      "node_id": "pkg/server/router.go:ServeHTTP:1",
+      "type": "method",
+      "name": "ServeHTTP",
+      "file_path": "pkg/server/router.go",
+      "start_line": 1,
+      "end_line": 20,
+      "signature": "func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request)",
+      "docstring": "Dispatch incoming HTTP requests to matched Go handlers",
+      "calls": [
+        "matchRoute"
+      ],
+      "body": "func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {\n    r.matchRoute(req.URL.Path)\n}"
+    },
+    {
+      "node_id": "analysis/diff_parser.py:parse_pr_diff:1",
+      "type": "function",
+      "name": "parse_pr_diff",
+      "file_path": "analysis/diff_parser.py",
+      "start_line": 1,
+      "end_line": 30,
+      "signature": "def parse_pr_diff(raw_diff: str):",
+      "docstring": "解析 GitHub PR 的 unified diff 文本并统计增删行",
+      "calls": [],
+      "body": "def parse_pr_diff(raw_diff: str):\n    return files"
+    },
+    {
+      "node_id": "README.md:README:1",
+      "type": "doc",
+      "name": "README",
+      "file_path": "README.md",
+      "start_line": 1,
+      "end_line": 20,
+      "signature": "# Demo Service",
+      "docstring": "Environment variables: LLM_API_KEY, REDIS_HOST, RATE_LIMIT_PER_MIN",
+      "calls": [],
+      "body": "# Demo Service\nConfigure LLM_API_KEY and REDIS_HOST in .env before starting uvicorn."
     }
   ],
   "cases": [
@@ -63,15 +114,39 @@
     },
     {
       "question": "how is an access token verified",
-      "source_file": "auth.py"
+      "source_file": "auth/middleware.py"
     },
     {
       "question": "where are chat messages persisted",
-      "source_file": "store.py"
+      "source_file": "storage/store.py"
     },
     {
       "question": "load_routes",
       "source_file": "routes.py"
+    },
+    {
+      "question": "parse_pr_diff 在哪定义的？",
+      "source_file": "analysis/diff_parser.py"
+    },
+    {
+      "question": "滑动窗口限流怎么实现的",
+      "source_file": "cache/limiter.py"
+    },
+    {
+      "question": "MessageStore.save_message",
+      "source_file": "storage/store.py"
+    },
+    {
+      "question": "how does Go router dispatch HTTP requests",
+      "source_file": "pkg/server/router.go"
+    },
+    {
+      "question": "auth middleware",
+      "source_file": "auth/middleware.py"
+    },
+    {
+      "question": "how to configure LLM_API_KEY and REDIS_HOST",
+      "source_file": "README.md"
     }
   ]
 }

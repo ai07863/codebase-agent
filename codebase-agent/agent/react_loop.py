@@ -1,9 +1,11 @@
 import hashlib
+import json
 import logging
 import re
 import subprocess
 import time
 from pathlib import Path
+from typing import Iterator
 from openai import (
     OpenAI, APIConnectionError, APITimeoutError, AuthenticationError,
     PermissionDeniedError, NotFoundError, BadRequestError,
@@ -15,8 +17,9 @@ from retrieval.hybrid_search import hybrid_search, diversify
 from embedding.embedder import Embedder
 from agent.router import classify_query, is_overview_query
 from agent.tools.file_reader import read_file_tool
-from code_parser.relationship import build_project_map
-from cache.redis_cache import Cache
+from code_parser.relationship import build_project_map, find_callers
+from cache.redis_cache import Cache, get_shared_cache, mark_cache_failed
+from web.files import resolve_repo_file
 
 
 logger = logging.getLogger("codebase-agent.retrieval")
@@ -26,13 +29,13 @@ _SYSTEM_PROMPT = """You are a codebase analysis assistant. You answer questions 
 
 You are given:
 1. A project structure map (files and how many functions/classes each contains).
-2. Relevant source excerpts.
+2. Relevant source excerpts (with 1-hop call relationships when available).
 
 Rules:
 1. Base your answer on the provided material. Do not invent files, modules, or APIs that are not shown.
 2. Cite sources compactly: name the file like `path/to/file.py`. Add `:line` only when pointing at one specific definition, and never cite a line range.
 3. Do not repeat the same citation in every sentence.
-4. Answer as much as the material allows. If part of the question is not covered, briefly say which part is missing instead of padding the answer with caveats."""
+4. Answer as much as the material allows. If part of the question is not covered, use tools if available or briefly say which part is missing instead of padding the answer with caveats."""
 
 
 _STOP_WORDS = {
@@ -42,12 +45,43 @@ _STOP_WORDS = {
     "that", "and", "or", "used", "use",
 }
 
+_FOLLOWUP_HINTS = (
+    "它", "这个", "那个", "上面", "刚才", "这里", "里面", "其中", "继续", "详细",
+    "it", "this", "that", "they", "them", "above", "same", "more detail",
+)
+
+_LANG_BY_EXT = {
+    ".py": "python",
+    ".go": "go",
+    ".js": "javascript",
+    ".jsx": "jsx",
+    ".ts": "typescript",
+    ".tsx": "tsx",
+    ".java": "java",
+    ".rs": "rust",
+    ".rb": "ruby",
+    ".sh": "bash",
+    ".json": "json",
+    ".yaml": "yaml",
+    ".yml": "yaml",
+    ".toml": "toml",
+    ".md": "markdown",
+    ".sql": "sql",
+}
+
 _MAX_SNIPPET_LINES = 80
+_MAX_CONTEXT_CHARS = 24_000
+_MAX_HISTORY_CHARS = 8_000
+_MAX_TOOL_ROUNDS = 3
 
 # Cache key versioning: bump _CACHE_SCHEMA on layout changes and _PROMPT_VERSION
 # whenever _SYSTEM_PROMPT (or the message layout) changes, so old answers are not reused.
-_CACHE_SCHEMA = "v3"
-_PROMPT_VERSION = "p1"
+_CACHE_SCHEMA = "v4"
+_PROMPT_VERSION = "p2"
+
+
+def _fence_lang(file_path: str) -> str:
+    return _LANG_BY_EXT.get(Path(file_path).suffix.lower(), "")
 
 
 def _identifiers(query: str) -> list[str]:
@@ -67,6 +101,29 @@ def _choose_identifier(query: str, ast_index: ASTIndex) -> str:
         if ast_index.lookup(candidate):
             return candidate
     return candidates[0] if candidates else query
+
+
+def _expand_followup_query(query: str, history: list[dict] | None) -> str:
+    """Enrich pronoun-heavy follow-up queries with symbols from the previous turn for retrieval."""
+    if not history:
+        return query
+    q_lower = query.lower()
+    has_pronoun = any(h in q_lower for h in _FOLLOWUP_HINTS)
+    has_own_ident = bool(_identifiers(query))
+    if not has_pronoun and has_own_ident:
+        return query
+    recent_text = " ".join(
+        (m.get("content") or "")[:400] for m in history[-2:] if m.get("role") in ("user", "assistant")
+    )
+    hints = []
+    for tok in _identifiers(recent_text):
+        if len(tok) >= 3 and tok not in hints:
+            hints.append(tok)
+        if len(hints) >= 5:
+            break
+    if not hints:
+        return query
+    return f"{query} {' '.join(hints)}"
 
 
 def _read_snippet(repo_path: str, file_path: str, start_line: int, end_line: int,
@@ -90,15 +147,51 @@ def _retrieve(query: str, vector_store: VectorStore, ast_index: ASTIndex,
     return hybrid_search(query, vector_store, ast_index, embedder, k)
 
 
-def _build_context(results: list[SearchResult], repo_path: str, project_map: str = "") -> str:
+def _relation_hint(result: SearchResult, ast_index: ASTIndex | None) -> str:
+    if ast_index is None:
+        return ""
+    node = next((n for n in ast_index.lookup(result.name) if n.node_id == result.node_id), None)
+    if node is None or node.type in ("doc", "module"):
+        return ""
+    parts = []
+    defined = set(ast_index.by_name.keys())
+    callees = [c for c in node.calls if c in defined and c != node.name][:6]
+    if callees:
+        parts.append(f"Calls: {', '.join(callees)}")
+    callers = [c for c in find_callers(ast_index.nodes, node.name) if c != node.name][:6]
+    if callers:
+        parts.append(f"Called by: {', '.join(dict.fromkeys(callers))}")
+    return f"_{' | '.join(parts)}_\n" if parts else ""
+
+
+def _build_context(results: list[SearchResult], repo_path: str, project_map: str = "",
+                   ast_index: ASTIndex | None = None,
+                   max_chars: int = _MAX_CONTEXT_CHARS) -> str:
     sections = []
+    budget = max_chars
     if project_map:
-        sections.append(f"## Project structure\n{project_map}")
+        sec = f"## Project structure\n{project_map}"
+        sections.append(sec)
+        budget -= len(sec)
     blocks = []
     for r in results:
+        if budget <= 200:
+            break
         code = _read_snippet(repo_path, r.file_path, r.start_line, r.end_line)
-        if code:
-            blocks.append(f"### {r.file_path} — {r.name}\n```python\n{code}\n```")
+        if not code:
+            continue
+        lang = _fence_lang(r.file_path)
+        rel_line = _relation_hint(r, ast_index)
+        header = f"### {r.file_path} — {r.name}\n{rel_line}```{lang}\n"
+        footer = "\n```"
+        allowed_code = budget - len(header) - len(footer)
+        if allowed_code < 120:
+            break
+        if len(code) > allowed_code:
+            code = code[:allowed_code].rstrip() + "\n# ... (truncated)"
+        block = f"{header}{code}{footer}"
+        blocks.append(block)
+        budget -= len(block) + 2
     source = "\n\n".join(blocks) if blocks else "(no source code retrieved)"
     sections.append(f"## Relevant source\n{source}")
     return "\n\n".join(sections)
@@ -125,6 +218,24 @@ def _build_user_message(query: str, context: str, overview: bool = False) -> str
     return "\n\n".join(parts)
 
 
+def _trim_history(history: list[dict] | None, max_chars: int = _MAX_HISTORY_CHARS) -> list[dict]:
+    valid = [
+        {"role": msg["role"], "content": msg["content"]}
+        for msg in (history or [])[-12:]
+        if msg.get("role") in ("user", "assistant") and msg.get("content")
+    ]
+    kept: list[dict] = []
+    total = 0
+    for msg in reversed(valid):
+        size = len(msg["content"])
+        if kept and total + size > max_chars:
+            break
+        kept.append(msg)
+        total += size
+    kept.reverse()
+    return kept
+
+
 def _build_messages(query: str, context: str, overview: bool = False,
                     history: list[dict] | None = None,
                     recall: list[dict] | None = None) -> list[dict]:
@@ -137,31 +248,128 @@ def _build_messages(query: str, context: str, overview: bool = False,
             "role": "system",
             "content": "这是可能与当前问题相关的**更早对话**片段，可用于回溯：\n" + lines,
         })
-    for msg in (history or [])[-12:]:
-        role = msg.get("role")
-        content = msg.get("content")
-        if role in ("user", "assistant") and content:
-            messages.append({"role": role, "content": content})
+    messages.extend(_trim_history(history))
     messages.append({"role": "user", "content": _build_user_message(query, context, overview)})
     return messages
+
+
+_AGENT_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "search_code",
+            "description": "Search the repository for functions, classes, or keywords when the initial excerpts are insufficient.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Symbol name or search phrase"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a slice of a file inside the repository by relative path and line range.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string", "description": "Relative path inside the repository"},
+                    "start_line": {"type": "integer", "default": 1},
+                    "end_line": {"type": "integer", "default": 120},
+                },
+                "required": ["file_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "find_callers",
+            "description": "Find functions/methods in the repository that call a given symbol name.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "symbol": {"type": "string", "description": "Function or method name"},
+                },
+                "required": ["symbol"],
+            },
+        },
+    },
+]
+
+
+def _execute_tool(name: str, raw_args: str, repo_path: str,
+                  vector_store: VectorStore, ast_index: ASTIndex, embedder: Embedder) -> str:
+    try:
+        args = json.loads(raw_args or "{}")
+    except ValueError:
+        return "Invalid JSON arguments."
+
+    if name == "search_code":
+        q = str(args.get("query") or "").strip()
+        if not q:
+            return "Empty query."
+        hits = hybrid_search(q, vector_store, ast_index, embedder, k=5)
+        if not hits:
+            return "No matches found."
+        lines = []
+        for h in hits:
+            snippet = _read_snippet(repo_path, h.file_path, h.start_line, h.end_line, max_lines=30)
+            lines.append(f"### {h.file_path}:{h.start_line} — {h.name}\n{snippet[:1000]}")
+        return "\n\n".join(lines)[:4000]
+
+    if name == "read_file":
+        rel = str(args.get("file_path") or "").strip()
+        start = max(1, int(args.get("start_line") or 1))
+        end = max(start, min(start + 119, int(args.get("end_line") or (start + 99))))
+        try:
+            target = resolve_repo_file(Path(repo_path), rel)
+        except Exception as exc:
+            return f"Cannot read file: {exc}"
+        return read_file_tool(str(target), start, end)[:4000]
+
+    if name == "find_callers":
+        symbol = str(args.get("symbol") or "").strip()
+        if not symbol:
+            return "Empty symbol."
+        callers = list(dict.fromkeys(find_callers(ast_index.nodes, symbol)))[:20]
+        if not callers:
+            return f"No callers found for `{symbol}`."
+        return f"Callers of `{symbol}`: {', '.join(callers)}"
+
+    return f"Unknown tool: {name}"
 
 
 _NON_RETRYABLE = (AuthenticationError, PermissionDeniedError, NotFoundError, BadRequestError)
 
 
 def _chat(client: OpenAI, model: str, messages: list[dict],
-          timeout: float = 60, retries: int = 2):
+          timeout: float = 60, retries: int = 2, tools: list[dict] | None = None):
     last = None
     for attempt in range(retries + 1):
         try:
-            return client.chat.completions.create(
-                model=model, messages=messages, temperature=0.3, timeout=timeout,
-            )
+            kwargs = {"model": model, "messages": messages, "temperature": 0.3, "timeout": timeout}
+            if tools:
+                kwargs["tools"] = tools
+                kwargs["tool_choice"] = "auto"
+            return client.chat.completions.create(**kwargs)
+        except BadRequestError:
+            if tools:
+                # Some OpenAI-compatible models do not support tool calling; retry once without tools.
+                tools = None
+                continue
+            raise
         except _NON_RETRYABLE:
             raise
         except Exception as exc:
             status = getattr(exc, "status_code", None)
             if status in (400, 401, 403, 404):
+                if status == 400 and tools:
+                    tools = None
+                    continue
                 raise
             last = exc
             if attempt < retries:
@@ -172,6 +380,57 @@ def _chat(client: OpenAI, model: str, messages: list[dict],
                 )
                 time.sleep(delay)
     raise last
+
+
+def _run_react_chat(client: OpenAI, model: str, messages: list[dict],
+                    repo_path: str, vector_store: VectorStore, ast_index: ASTIndex,
+                    embedder: Embedder, timeout: float = 60, retries: int = 2,
+                    enable_tools: bool = True) -> tuple[str, int, int, int]:
+    """Run up to _MAX_TOOL_ROUNDS of tool-assisted chat; returns (answer, prompt_tok, comp_tok, tool_calls)."""
+    working = list(messages)
+    total_prompt = 0
+    total_comp = 0
+    tool_count = 0
+    tools = _AGENT_TOOLS if enable_tools else None
+
+    for round_idx in range(_MAX_TOOL_ROUNDS):
+        use_tools = tools if round_idx < _MAX_TOOL_ROUNDS - 1 else None
+        response = _chat(client, model, working, timeout=timeout, retries=retries, tools=use_tools)
+        usage = getattr(response, "usage", None)
+        if usage is not None:
+            total_prompt += int(getattr(usage, "prompt_tokens", 0) or 0)
+            total_comp += int(getattr(usage, "completion_tokens", 0) or 0)
+
+        msg = response.choices[0].message
+        tool_calls = getattr(msg, "tool_calls", None) or []
+        if not tool_calls or not use_tools:
+            return (msg.content or ""), total_prompt, total_comp, tool_count
+
+        working.append({
+            "role": "assistant",
+            "content": msg.content or "",
+            "tool_calls": [
+                {
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {"name": tc.function.name, "arguments": tc.function.arguments},
+                }
+                for tc in tool_calls
+            ],
+        })
+        for tc in tool_calls[:4]:
+            tool_count += 1
+            output = _execute_tool(
+                tc.function.name, tc.function.arguments,
+                repo_path, vector_store, ast_index, embedder,
+            )
+            working.append({
+                "role": "tool",
+                "tool_call_id": tc.id,
+                "content": output,
+            })
+
+    return "", total_prompt, total_comp, tool_count
 
 
 def _fallback_answer(results: list[SearchResult], exc: Exception) -> str:
@@ -218,7 +477,7 @@ def _cache_key(repo_name: str, repo_path: str, query: str, settings: Settings,
 
 def _open_cache(settings: Settings) -> Cache | None:
     try:
-        return Cache(host=settings.redis_host, port=settings.redis_port)
+        return get_shared_cache(host=settings.redis_host, port=settings.redis_port)
     except Exception:
         return None
 
@@ -229,6 +488,7 @@ def _cache_get(cache: Cache | None, key: str) -> str | None:
     try:
         return cache.get(key)
     except Exception:
+        mark_cache_failed(cache)
         return None
 
 
@@ -238,7 +498,59 @@ def _cache_set(cache: Cache | None, key: str, value: str, ttl: int = 86400) -> N
     try:
         cache.set(key, value, ttl=ttl)
     except Exception:
-        pass
+        mark_cache_failed(cache)
+
+
+def _estimate_messages_tokens(messages: list[dict]) -> int:
+    return sum(len(str(m.get("content") or "")) for m in messages) // 4
+
+
+def _prepare_query(query: str, repo_path: str, vector_store: VectorStore,
+                   ast_index: ASTIndex, embedder: Embedder, settings: Settings,
+                   history: list[dict] | None, recall: list[dict] | None,
+                   trace: dict) -> tuple[list[SearchResult], list[dict]]:
+    repo_name = repo_path.rstrip("/\\").split("/")[-1].split("\\")[-1]
+    retrieval_query = _expand_followup_query(query, history)
+    route = classify_query(query)
+    overview = is_overview_query(query)
+    k = 10 if overview else 5
+    results = _retrieve(retrieval_query, vector_store, ast_index, embedder, route, k=k, overview=overview)
+    project_map = build_project_map(ast_index.nodes)
+    context = _build_context(results, repo_path, project_map, ast_index=ast_index)
+    messages = _build_messages(query, context, overview, history, recall)
+    logger.info(
+        "QA repo=%s route=%s hits=%s context_chars=%d",
+        repo_name,
+        route,
+        [(r.name, r.file_path, round(r.score, 3)) for r in results],
+        len(context),
+    )
+    trace.update({
+        "route": route,
+        "overview": overview,
+        "retrieved": [
+            {"name": r.name, "file_path": r.file_path, "file": r.file_path, "score": round(r.score, 3)}
+            for r in results
+        ],
+        "context_chars": len(context),
+        "context_tokens_est": _estimate_messages_tokens(messages),
+        "llm_model": settings.llm_model,
+        "cached": False,
+    })
+    return results, messages
+
+
+def _record_cost(trace: dict, settings: Settings, answer: str,
+                 prompt_tokens: int = 0, completion_tokens: int = 0) -> None:
+    trace["answer_len"] = len(answer)
+    in_tok = prompt_tokens or (trace.get("context_tokens_est") or 0)
+    out_tok = completion_tokens or (len(answer) // 4)
+    trace["context_tokens_est"] = in_tok
+    trace["cost_est"] = round(
+        in_tok / 1000 * settings.llm_price_input_per_1k
+        + out_tok / 1000 * settings.llm_price_output_per_1k,
+        6,
+    )
 
 
 def process_query(query: str, repo_path: str, vector_store: VectorStore,
@@ -250,68 +562,99 @@ def process_query(query: str, repo_path: str, vector_store: VectorStore,
     repo_name = repo_path.rstrip("/\\").split("/")[-1].split("\\")[-1]
     cache = _open_cache(settings)
     cache_key = _cache_key(repo_name, repo_path, query, settings, history, recall) if cache else ""
+    cached = _cache_get(cache, cache_key)
+    if cached:
+        trace.update({"cached": True, "llm_ok": True, "answer_len": len(cached)})
+        return cached
+
+    client = OpenAI(api_key=settings.llm_api_key, base_url=settings.llm_base_url)
+    results, messages = _prepare_query(
+        query, repo_path, vector_store, ast_index, embedder, settings, history, recall, trace
+    )
+
+    started = time.perf_counter()
+    degraded = False
+    prompt_tokens = 0
+    completion_tokens = 0
     try:
-        cached = _cache_get(cache, cache_key)
-        if cached:
-            trace.update({"cached": True, "answer_len": len(cached)})
-            return cached
-
-        client = OpenAI(api_key=settings.llm_api_key, base_url=settings.llm_base_url)
-        route = classify_query(query)
-        overview = is_overview_query(query)
-        k = 10 if overview else 5
-        results = _retrieve(query, vector_store, ast_index, embedder, route, k=k, overview=overview)
-        project_map = build_project_map(ast_index.nodes)
-        context = _build_context(results, repo_path, project_map)
-        logger.info(
-            "QA repo=%s route=%s hits=%s context_chars=%d",
-            repo_name,
-            route,
-            [(r.name, r.file_path, round(r.score, 3)) for r in results],
-            len(context),
+        answer, prompt_tokens, completion_tokens, _tool_calls = _run_react_chat(
+            client, settings.llm_model, messages,
+            repo_path, vector_store, ast_index, embedder,
+            timeout=settings.llm_timeout, retries=settings.llm_retries,
         )
-        trace.update({
-            "route": route,
-            "overview": overview,
-            "retrieved": [{"name": r.name, "file": r.file_path, "score": round(r.score, 3)} for r in results],
-            "context_chars": len(context),
-            "context_tokens_est": len(context) // 4,
-            "llm_model": settings.llm_model,
-            "cached": False,
-        })
-
-        messages = _build_messages(query, context, overview, history, recall)
-
-        started = time.perf_counter()
-        degraded = False
-        try:
-            response = _chat(
-                client, settings.llm_model, messages,
-                timeout=settings.llm_timeout, retries=settings.llm_retries,
-            )
-            answer = response.choices[0].message.content or ""
-            trace["llm_ok"] = True
-        except Exception as exc:
-            degraded = True
-            trace["llm_ok"] = False
-            trace["llm_error"] = f"{type(exc).__name__}: {exc}"[:200]
-            trace["fallback"] = True
-            logger.error("LLM failed, degrading to retrieval list: %s", exc)
-            answer = _fallback_answer(results, exc)
-        finally:
-            trace["llm_latency_ms"] = int((time.perf_counter() - started) * 1000)
-
-        trace["answer_len"] = len(answer)
-        input_tokens = trace.get("context_tokens_est") or 0
-        output_tokens = len(answer) // 4
-        trace["cost_est"] = round(
-            input_tokens / 1000 * settings.llm_price_input_per_1k
-            + output_tokens / 1000 * settings.llm_price_output_per_1k,
-            6,
-        )
-        if not degraded:
-            _cache_set(cache, cache_key, answer)
-        return answer
+        trace["llm_ok"] = True
+    except Exception as exc:
+        degraded = True
+        trace["llm_ok"] = False
+        trace["llm_error"] = f"{type(exc).__name__}: {exc}"[:200]
+        trace["fallback"] = True
+        logger.error("LLM failed, degrading to retrieval list: %s", exc)
+        answer = _fallback_answer(results, exc)
     finally:
-        if cache is not None:
-            cache.close()
+        trace["llm_latency_ms"] = int((time.perf_counter() - started) * 1000)
+
+    _record_cost(trace, settings, answer, prompt_tokens, completion_tokens)
+    if not degraded:
+        _cache_set(cache, cache_key, answer)
+    return answer
+
+
+def process_query_stream(query: str, repo_path: str, vector_store: VectorStore,
+                         ast_index: ASTIndex, embedder: Embedder, settings: Settings,
+                         history: list[dict] | None = None,
+                         recall: list[dict] | None = None,
+                         trace: dict | None = None) -> Iterator[str]:
+    """Stream answer chunks for SSE endpoints; populates trace in-place."""
+    trace = trace if trace is not None else {}
+    repo_name = repo_path.rstrip("/\\").split("/")[-1].split("\\")[-1]
+    cache = _open_cache(settings)
+    cache_key = _cache_key(repo_name, repo_path, query, settings, history, recall) if cache else ""
+    cached = _cache_get(cache, cache_key)
+    if cached:
+        trace.update({"cached": True, "llm_ok": True, "answer_len": len(cached)})
+        yield cached
+        return
+
+    client = OpenAI(api_key=settings.llm_api_key, base_url=settings.llm_base_url)
+    results, messages = _prepare_query(
+        query, repo_path, vector_store, ast_index, embedder, settings, history, recall, trace
+    )
+
+    started = time.perf_counter()
+    chunks: list[str] = []
+    degraded = False
+    try:
+        stream = client.chat.completions.create(
+            model=settings.llm_model,
+            messages=messages,
+            temperature=0.3,
+            timeout=settings.llm_timeout,
+            stream=True,
+        )
+        for event in stream:
+            choices = getattr(event, "choices", None) or []
+            if not choices:
+                continue
+            delta = getattr(choices[0], "delta", None)
+            piece = getattr(delta, "content", None) if delta is not None else None
+            if piece:
+                chunks.append(piece)
+                yield piece
+        trace["llm_ok"] = True
+    except Exception as exc:
+        degraded = True
+        trace["llm_ok"] = False
+        trace["llm_error"] = f"{type(exc).__name__}: {exc}"[:200]
+        trace["fallback"] = True
+        logger.error("LLM stream failed, degrading to retrieval list: %s", exc)
+        if not chunks:
+            fb = _fallback_answer(results, exc)
+            chunks.append(fb)
+            yield fb
+    finally:
+        trace["llm_latency_ms"] = int((time.perf_counter() - started) * 1000)
+
+    answer = "".join(chunks)
+    _record_cost(trace, settings, answer)
+    if not degraded and answer:
+        _cache_set(cache, cache_key, answer)

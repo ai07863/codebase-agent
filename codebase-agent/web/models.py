@@ -4,6 +4,7 @@ from pydantic import BaseModel
 class AnalyzeRequest(BaseModel):
     repo_url: str
     branch: str | None = None
+    refresh: bool = False
 
 
 class AnalyzeResponse(BaseModel):
@@ -22,11 +23,13 @@ class QueryResponse(BaseModel):
     answer: str
     repo_name: str
     conversation_id: str | None = None
+    trace_id: int | None = None
 
 
 class FeedbackRequest(BaseModel):
     repo: str | None = None
     conversation_id: str | None = None
+    trace_id: int | None = None
     question: str = ""
     rating: int
     comment: str | None = None

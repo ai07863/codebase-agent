@@ -1,3 +1,4 @@
+import ipaddress
 import re
 import subprocess
 from pathlib import Path
@@ -12,13 +13,42 @@ _NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 _REF_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 
+_BLOCKED_HOST_SUFFIXES = (".localhost", ".local", ".internal")
 
-def parse_repo_url(url: str) -> str:
+
+def _validate_host(hostname: str | None, allowed_hosts: set[str] | None = None) -> str:
+    host = (hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise RepoValidationError("Repository URL must include a valid host")
+    if host == "localhost" or host.endswith(_BLOCKED_HOST_SUFFIXES):
+        raise RepoValidationError("Local or internal repository hosts are not allowed")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None and (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    ):
+        raise RepoValidationError("Private or loopback IP hosts are not allowed")
+    if allowed_hosts:
+        normalized = {h.strip().lower() for h in allowed_hosts if h.strip()}
+        if normalized and host not in normalized:
+            raise RepoValidationError(f"Repository host '{host}' is not in ALLOWED_GIT_HOSTS")
+    return host
+
+
+def parse_repo_url(url: str, allowed_hosts: set[str] | None = None) -> str:
     parsed = urlparse((url or "").strip())
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise RepoValidationError("Only http(s) repository URLs are supported")
     if parsed.query or parsed.fragment or parsed.username or parsed.password:
         raise RepoValidationError("Repository URL must not include credentials, query, or fragment")
+    _validate_host(parsed.hostname, allowed_hosts=allowed_hosts)
     segments = [segment for segment in parsed.path.split("/") if segment]
     if len(segments) != 2:
         raise RepoValidationError("URL must be in the form https://host/owner/repository")

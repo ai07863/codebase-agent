@@ -5,13 +5,24 @@ import json
 import sys
 from pathlib import Path
 
+_ROOT = str(Path(__file__).resolve().parent.parent)
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+from agent.router import classify_query, is_overview_query
 from code_parser.ast_parser import CodeNode
 from retrieval.ast_index import ASTIndex
+from retrieval.hybrid_search import hybrid_search, diversify
 
 try:
     from evaluation.matching import path_matches
 except ModuleNotFoundError:  # running as a script: python evaluation/ci_benchmark.py
     from matching import path_matches
+
+
+class _NullVectorStore:
+    def search(self, query: str, embedder, k: int = 5):
+        return []
 
 
 def load_dataset(path: str | Path) -> dict:
@@ -25,20 +36,28 @@ def _nodes(raw_nodes: list[dict]) -> list[CodeNode]:
 def evaluate(raw_nodes: list[dict], cases: list[dict], k: int = 3) -> dict:
     nodes = _nodes(raw_nodes)
     ast_index = ASTIndex(nodes)
+    vec = _NullVectorStore()
     hits = 0
     details = []
     for case in cases:
         question = case["question"]
         expected = case["source_file"]
-        merged: dict[str, object] = {}
-        for result in list(ast_index.search_by_name(question)) + list(ast_index.bm25.search(question, k)):
-            merged.setdefault(result.node_id, result)
-        ranked = list(merged.values())[:k]
+        route = classify_query(question)
+        overview = is_overview_query(question)
+        if route == "exact":
+            ranked = ast_index.search_by_name(question)[:k]
+            if not ranked:
+                ranked = hybrid_search(question, vec, ast_index, None, k=k)
+        elif overview:
+            ranked = diversify(hybrid_search(question, vec, ast_index, None, k=k * 3), k)
+        else:
+            ranked = hybrid_search(question, vec, ast_index, None, k=k)
         hit = any(path_matches(expected, result.file_path) for result in ranked)
         hits += 1 if hit else 0
         details.append({
             "question": question,
             "expected": expected,
+            "route": route,
             "hit": hit,
             "retrieved": [result.file_path for result in ranked],
         })

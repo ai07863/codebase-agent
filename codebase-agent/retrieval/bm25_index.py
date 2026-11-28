@@ -12,7 +12,8 @@ _BODY_TOKEN_CHARS = 2000
 
 
 def _node_document(node: CodeNode) -> str:
-    return f"{node.name} {node.signature} {node.docstring} {node.body[:_BODY_TOKEN_CHARS]}"
+    parent = getattr(node, "parent_class", "") or ""
+    return f"{node.file_path} {parent} {node.name} {node.signature} {node.docstring} {node.body[:_BODY_TOKEN_CHARS]}"
 
 
 def tokenize(text: str) -> list[str]:

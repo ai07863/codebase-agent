@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import json
 import sqlite3
 import uuid
@@ -17,7 +19,6 @@ class ConversationStore:
     def _conn(self) -> sqlite3.Connection:
         con = sqlite3.connect(self.db_path)
         con.row_factory = sqlite3.Row
-        con.execute("PRAGMA journal_mode=WAL")
         con.execute("PRAGMA busy_timeout=5000")
         return con
 
@@ -26,6 +27,7 @@ class ConversationStore:
         if str(parent):
             parent.mkdir(parents=True, exist_ok=True)
         with self._conn() as con:
+            con.execute("PRAGMA journal_mode=WAL")
             con.execute(
                 "CREATE TABLE IF NOT EXISTS conversations ("
                 "id TEXT PRIMARY KEY, repo TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', "
@@ -48,17 +50,27 @@ class ConversationStore:
             con.execute(
                 "CREATE TABLE IF NOT EXISTS answer_feedback ("
                 "id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, repo TEXT, "
-                "conversation_id TEXT, question TEXT, rating INTEGER NOT NULL, comment TEXT)"
+                "conversation_id TEXT, trace_id INTEGER, question TEXT, rating INTEGER NOT NULL, comment TEXT)"
             )
             for column, kind in (("cost_est", "REAL"), ("fallback", "INTEGER")):
                 try:
                     con.execute(f"ALTER TABLE query_traces ADD COLUMN {column} {kind}")
                 except sqlite3.OperationalError:
                     pass
+            try:
+                con.execute("ALTER TABLE answer_feedback ADD COLUMN trace_id INTEGER")
+            except sqlite3.OperationalError:
+                pass
+            con.execute("CREATE INDEX IF NOT EXISTS idx_conversations_repo ON conversations(repo)")
+            con.execute("CREATE INDEX IF NOT EXISTS idx_messages_conv_id ON messages(conversation_id)")
+            con.execute("CREATE INDEX IF NOT EXISTS idx_traces_ts ON query_traces(ts)")
+            con.execute("CREATE INDEX IF NOT EXISTS idx_traces_conv ON query_traces(conversation_id)")
+            con.execute("CREATE INDEX IF NOT EXISTS idx_feedback_ts ON answer_feedback(ts)")
+            con.execute("CREATE INDEX IF NOT EXISTS idx_feedback_trace ON answer_feedback(trace_id)")
 
-    def add_trace(self, trace: dict) -> None:
+    def add_trace(self, trace: dict) -> int:
         with self._conn() as con:
-            con.execute(
+            cur = con.execute(
                 "INSERT INTO query_traces (ts, repo, conversation_id, context_conversation_id, "
                 "question, route, overview, retrieved, context_chars, context_tokens_est, "
                 "llm_model, llm_latency_ms, llm_ok, llm_error, cached, answer_len, "
@@ -85,6 +97,7 @@ class ConversationStore:
                     1 if trace.get("fallback") else 0,
                 ),
             )
+            return int(cur.lastrowid)
 
     def recent_traces(self, limit: int = 50) -> list[dict]:
         with self._conn() as con:
@@ -96,12 +109,13 @@ class ConversationStore:
     def add_feedback(self, fb: dict) -> None:
         with self._conn() as con:
             con.execute(
-                "INSERT INTO answer_feedback (ts, repo, conversation_id, question, rating, comment) "
-                "VALUES (?,?,?,?,?,?)",
+                "INSERT INTO answer_feedback (ts, repo, conversation_id, trace_id, question, rating, comment) "
+                "VALUES (?,?,?,?,?,?,?)",
                 (
                     fb.get("ts") or _now(),
                     fb.get("repo"),
                     fb.get("conversation_id"),
+                    fb.get("trace_id"),
                     fb.get("question"),
                     int(fb.get("rating", 0)),
                     fb.get("comment"),
@@ -207,3 +221,15 @@ class ConversationStore:
         with self._conn() as con:
             con.execute("DELETE FROM messages WHERE conversation_id = ?", (conv_id,))
             con.execute("DELETE FROM conversations WHERE id = ?", (conv_id,))
+
+    def delete_by_repo(self, repo: str) -> list[str]:
+        with self._conn() as con:
+            rows = con.execute(
+                "SELECT id FROM conversations WHERE repo = ?", (repo,)
+            ).fetchall()
+            conv_ids = [r["id"] for r in rows]
+            if conv_ids:
+                placeholders = ",".join("?" for _ in conv_ids)
+                con.execute(f"DELETE FROM messages WHERE conversation_id IN ({placeholders})", conv_ids)
+                con.execute("DELETE FROM conversations WHERE repo = ?", (repo,))
+        return conv_ids

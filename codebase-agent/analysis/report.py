@@ -7,11 +7,33 @@ logger = logging.getLogger("codebase-agent.pr")
 
 _STATUS_ZH = {"added": "新增", "modified": "修改", "deleted": "删除", "renamed": "重命名"}
 _RISK_ZH = {"high": "高", "medium": "中", "low": "低", "none": "无"}
+_MAX_DIFF_CHARS = 6000
+_MAX_FILE_PATCH_CHARS = 1500
+
+
+def _build_diff_excerpt(diff: PRDiff, max_chars: int = _MAX_DIFF_CHARS) -> str:
+    parts: list[str] = []
+    remaining = max_chars
+    for f in diff.files:
+        if remaining <= 120:
+            parts.append("...（其余文件 diff 已省略）")
+            break
+        patch = (f.patch or "").strip()
+        if not patch:
+            continue
+        snippet = patch[: min(_MAX_FILE_PATCH_CHARS, remaining - 80)]
+        if len(patch) > len(snippet):
+            snippet += "\n... (truncated)"
+        block = f"### {f.path} ({f.status}, +{f.additions}/-{f.deletions})\n```diff\n{snippet}\n```"
+        parts.append(block)
+        remaining -= len(block) + 2
+    return "\n\n".join(parts) if parts else "（无代码 diff 片段）"
 
 
 def _llm_summary(impact: dict, diff: PRDiff, settings) -> str:
     try:
         from openai import OpenAI
+        from agent.react_loop import _chat
 
         files = "\n".join(
             "- {file}（{status}，+{add}/-{dele}，触及函数：{funcs}）".format(
@@ -28,25 +50,31 @@ def _llm_summary(impact: dict, diff: PRDiff, settings) -> str:
             for fn, cs in impact["impacted_callers"].items()
             if cs
         ) or "无"
+        deleted = "、".join(impact.get("deleted_functions") or []) or "无"
+        diff_excerpt = _build_diff_excerpt(diff)
 
         prompt = (
             f"PR 标题：{diff.pr.title}\n"
             f"PR 描述：{(diff.pr.description or '')[:500]}\n\n"
             f"变更文件：\n{files}\n\n"
+            f"删除的函数：{deleted}\n"
             f"可能受影响的下游调用：\n{callers}\n\n"
+            f"核心代码 Diff 片段：\n{diff_excerpt}\n\n"
             f"系统评估的风险等级：{_RISK_ZH.get(impact['risk_score'], impact['risk_score'])}\n\n"
-            "请用简体中文写一段简明总结：这个 PR 改了什么、影响哪些模块或函数、可能的风险点。"
-            "3-6 句话，让不懂代码的人也大致能看懂；不要逐条罗列文件路径。"
+            "请结合上述真实代码改动用简体中文写一段简明评审总结："
+            "1) 实际改了什么核心逻辑；2) 影响哪些模块或下游调用；3) 需要注意的潜在风险或边界问题。"
+            "3-6 句话，客观具体，不要凭空编造未出现的代码。"
         )
         client = OpenAI(api_key=settings.llm_api_key, base_url=settings.llm_base_url)
-        resp = client.chat.completions.create(
-            model=settings.llm_model,
-            messages=[
-                {"role": "system", "content": "你是代码评审助手，用简体中文简洁地回答。"},
+        resp = _chat(
+            client,
+            settings.llm_model,
+            [
+                {"role": "system", "content": "你是严谨的代码评审助手，基于真实 diff 用简体中文简洁回答。"},
                 {"role": "user", "content": prompt},
             ],
-            temperature=0.3,
-            timeout=60,
+            timeout=getattr(settings, "llm_timeout", 60),
+            retries=getattr(settings, "llm_retries", 2),
         )
         return (resp.choices[0].message.content or "").strip()
     except Exception as exc:
@@ -129,7 +157,7 @@ def format_report(diff: PRDiff, impact: dict, summary: str = "") -> dict:
     }
 
 
-def generate_report(diff: PRDiff, repo_path: str, settings=None) -> dict:
-    impact = analyze_impact(diff, repo_path)
+def generate_report(diff: PRDiff, repo_path: str, settings=None, base_repo_path: str | None = None) -> dict:
+    impact = analyze_impact(diff, repo_path, base_repo_path=base_repo_path)
     summary = _llm_summary(impact, diff, settings) if settings is not None else ""
     return format_report(diff, impact, summary)

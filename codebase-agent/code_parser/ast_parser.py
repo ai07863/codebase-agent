@@ -17,6 +17,8 @@ class CodeNode:
     docstring: str
     calls: list[str] = field(default_factory=list)
     body: str = ""
+    parent_class: str = ""
+    imports: list[str] = field(default_factory=list)
 
 
 _PARSER_CACHE = {}
@@ -32,6 +34,14 @@ def _get_parser(language: str):
         elif language == "go":
             import tree_sitter_go as tsgo
             parser = Parser(Language(tsgo.language()))
+        elif language == "javascript":
+            import tree_sitter_javascript as tsjs
+            parser = Parser(Language(tsjs.language()))
+        elif language == "typescript":
+            import tree_sitter_typescript as tsts
+            lang_fn = getattr(tsts, "language_typescript", None) or getattr(tsts, "language", None)
+            if lang_fn is not None:
+                parser = Parser(Language(lang_fn()))
     except Exception:
         parser = None
     _PARSER_CACHE[language] = parser
@@ -39,8 +49,16 @@ def _get_parser(language: str):
 
 
 def _detect_language(file_path: str) -> str | None:
-    ext = Path(file_path).suffix
-    mapping = {".py": "python", ".js": "javascript", ".ts": "typescript", ".go": "go", ".java": "java"}
+    ext = Path(file_path).suffix.lower()
+    mapping = {
+        ".py": "python",
+        ".js": "javascript",
+        ".jsx": "javascript",
+        ".ts": "typescript",
+        ".tsx": "typescript",
+        ".go": "go",
+        ".java": "java",
+    }
     return mapping.get(ext)
 
 
@@ -60,10 +78,24 @@ _LANG_CONFIG = {
         "call": {"call_expression"},
         "body_field": "body",
     },
+    "javascript": {
+        "function": {"function_declaration"},
+        "method": {"method_definition"},
+        "class": {"class_declaration"},
+        "call": {"call_expression"},
+        "body_field": "body",
+    },
+    "typescript": {
+        "function": {"function_declaration"},
+        "method": {"method_definition"},
+        "class": {"class_declaration", "interface_declaration"},
+        "call": {"call_expression"},
+        "body_field": "body",
+    },
 }
 
 
-_SOURCE_EXTENSIONS = {".py", ".js", ".ts", ".go", ".java"}
+_SOURCE_EXTENSIONS = {".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".java"}
 _IGNORED_DIRS = {
     "node_modules", "venv", ".venv", "env", "dist", "build", "target",
     "__pycache__", "site-packages", ".tox", ".mypy_cache", ".pytest_cache", "vendor",
@@ -157,19 +189,56 @@ def _decl_name(node, source_bytes: bytes, lang: str) -> str | None:
     return source_bytes[name_node.start_byte:name_node.end_byte].decode("utf-8")
 
 
+def _extract_imports(root_node, source_bytes: bytes, lang: str) -> list[str]:
+    imports: list[str] = []
+    for child in root_node.children:
+        if lang == "python" and child.type in ("import_statement", "import_from_statement"):
+            text = source_bytes[child.start_byte:child.end_byte].decode("utf-8", errors="ignore").strip()
+            imports.append(text)
+        elif lang == "go" and child.type == "import_declaration":
+            text = source_bytes[child.start_byte:child.end_byte].decode("utf-8", errors="ignore").strip()
+            imports.append(text)
+        elif lang in ("javascript", "typescript") and child.type == "import_statement":
+            text = source_bytes[child.start_byte:child.end_byte].decode("utf-8", errors="ignore").strip()
+            imports.append(text)
+    return imports
+
+
 def _traverse(node, source_bytes: bytes, file_path: str, lang: str,
-              inside_class: bool = False) -> list[CodeNode]:
+              inside_class: str = "", file_imports: list[str] | None = None,
+              outer_node=None) -> list[CodeNode]:
     cfg = _LANG_CONFIG[lang]
     nodes = []
     node_type_raw = node.type
+
+    # Preserve Python decorators (@app.get(...), @cli.command(), etc.) on definitions.
+    if lang == "python" and node_type_raw == "decorated_definition":
+        definition = node.child_by_field_name("definition")
+        if definition is not None:
+            return _traverse(
+                definition, source_bytes, file_path, lang,
+                inside_class=inside_class, file_imports=file_imports, outer_node=node,
+            )
+
     if node_type_raw in cfg["function"] or node_type_raw in cfg["method"] or node_type_raw in cfg["class"]:
         name = _decl_name(node, source_bytes, lang)
         if name:
-            start_line = node.start_point[0] + 1
-            end_line = node.end_point[0] + 1
-            body = source_bytes[node.start_byte:node.end_byte].decode("utf-8")
-            sig = body.split("\n")[0].strip()
-            docstring = _extract_doc(node, source_bytes, lang)
+            span = outer_node if outer_node is not None else node
+            start_line = span.start_point[0] + 1
+            end_line = span.end_point[0] + 1
+            body = source_bytes[span.start_byte:span.end_byte].decode("utf-8", errors="ignore")
+            raw_sig_lines = [line.strip() for line in body.splitlines() if line.strip()]
+            if outer_node is not None:
+                # Include decorator lines + def/class signature line
+                sig_parts = []
+                for ln in raw_sig_lines:
+                    sig_parts.append(ln)
+                    if not ln.startswith("@"):
+                        break
+                sig = " ".join(sig_parts)
+            else:
+                sig = raw_sig_lines[0] if raw_sig_lines else ""
+            docstring = _extract_doc(span if outer_node is not None and lang != "python" else node, source_bytes, lang)
             if node_type_raw in cfg["class"]:
                 node_type = "class"
             elif node_type_raw in cfg["method"]:
@@ -189,15 +258,55 @@ def _traverse(node, source_bytes: bytes, file_path: str, lang: str,
                 docstring=docstring,
                 calls=list(set(calls)),
                 body=body,
+                parent_class=inside_class if node_type == "method" else "",
+                imports=list(file_imports) if file_imports else [],
             ))
             if node_type_raw in cfg["class"]:
                 class_body = node.child_by_field_name(cfg["body_field"])
                 if class_body:
                     for child in class_body.children:
-                        nodes.extend(_traverse(child, source_bytes, file_path, lang, inside_class=True))
+                        nodes.extend(_traverse(
+                            child, source_bytes, file_path, lang,
+                            inside_class=name, file_imports=file_imports,
+                        ))
     else:
         for child in node.children:
-            nodes.extend(_traverse(child, source_bytes, file_path, lang, inside_class))
+            nodes.extend(_traverse(
+                child, source_bytes, file_path, lang,
+                inside_class=inside_class, file_imports=file_imports,
+            ))
+    return nodes
+
+
+def _readme_nodes(root: Path) -> list[CodeNode]:
+    nodes: list[CodeNode] = []
+    for candidate in ("README.md", "readme.md", "README.rst"):
+        path = root / candidate
+        if not path.is_file():
+            continue
+        try:
+            if path.stat().st_size > 200_000:
+                continue
+            text = path.read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            continue
+        if not text:
+            continue
+        lines = text.splitlines()
+        rel = path.relative_to(root).as_posix()
+        nodes.append(CodeNode(
+            node_id=f"{rel}:README:1",
+            type="doc",
+            name=path.stem,
+            file_path=rel,
+            start_line=1,
+            end_line=len(lines),
+            signature=lines[0][:120] if lines else rel,
+            docstring="\n".join(lines[:10])[:600],
+            calls=[],
+            body=text[:8000],
+        ))
+        break
     return nodes
 
 
@@ -216,6 +325,28 @@ def parse_repo(repo_path: str) -> list[CodeNode]:
             tree = parser.parse(source_bytes)
         except OSError:
             continue
-        rel_path = str(file_path.relative_to(root))
-        nodes.extend(_traverse(tree.root_node, source_bytes, rel_path, lang))
+        rel_path = file_path.relative_to(root).as_posix()
+        file_imports = _extract_imports(tree.root_node, source_bytes, lang)
+        file_nodes = _traverse(tree.root_node, source_bytes, rel_path, lang, file_imports=file_imports)
+        if file_nodes:
+            nodes.extend(file_nodes)
+        else:
+            # Fallback module-level node for files with top-level config/routing/entrypoint code.
+            text = source_bytes.decode("utf-8", errors="ignore").strip()
+            if text:
+                lines = text.splitlines()
+                nodes.append(CodeNode(
+                    node_id=f"{rel_path}:<module>:1",
+                    type="module",
+                    name=file_path.stem,
+                    file_path=rel_path,
+                    start_line=1,
+                    end_line=len(lines),
+                    signature=f"# module {rel_path}",
+                    docstring="",
+                    calls=list(set(_extract_calls(tree.root_node, source_bytes, _LANG_CONFIG[lang]["call"]))),
+                    body=text[:4000],
+                    imports=file_imports,
+                ))
+    nodes.extend(_readme_nodes(root))
     return nodes

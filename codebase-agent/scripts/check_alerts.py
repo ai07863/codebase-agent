@@ -6,13 +6,33 @@
 """
 
 import argparse
+import base64
 import json
+import os
 import sys
 import urllib.request
+from pathlib import Path
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+except Exception:
+    pass
 
 
-def fetch_json(url: str) -> dict:
-    with urllib.request.urlopen(url, timeout=10) as resp:
+def _auth_headers(token: str = "", user: str = "", password: str = "") -> dict[str, str]:
+    headers: dict[str, str] = {}
+    if token:
+        headers["X-API-Token"] = token
+    elif password:
+        raw = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+        headers["Authorization"] = f"Basic {raw}"
+    return headers
+
+
+def fetch_json(url: str, headers: dict[str, str] | None = None) -> dict:
+    req = urllib.request.Request(url, headers=headers or {})
+    with urllib.request.urlopen(req, timeout=10) as resp:
         return json.load(resp)
 
 
@@ -20,6 +40,9 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="CodeBase Agent 指标告警检查")
     ap.add_argument("--url", default="http://127.0.0.1:8000")
     ap.add_argument("--days", type=int, default=1)
+    ap.add_argument("--token", default=os.getenv("API_TOKEN", ""), help="X-API-Token（默认读环境变量）")
+    ap.add_argument("--user", default=os.getenv("AUTH_USER", "admin"), help="HTTP Basic 用户名")
+    ap.add_argument("--password", default=os.getenv("AUTH_PASSWORD", ""), help="HTTP Basic 密码")
     ap.add_argument("--min-success", type=float, default=0.95)
     ap.add_argument("--max-p95-ms", type=float, default=30000)
     ap.add_argument("--min-good-rate", type=float, default=0.8)
@@ -29,7 +52,8 @@ def main() -> None:
                     help="降级回答占比上限")
     args = ap.parse_args()
 
-    m = fetch_json(f"{args.url}/metrics/summary?days={args.days}")
+    headers = _auth_headers(args.token, args.user, args.password)
+    m = fetch_json(f"{args.url}/metrics/summary?days={args.days}", headers=headers)
     problems = []
 
     if m.get("queries") and m.get("success_rate") is not None and m["success_rate"] < args.min_success:

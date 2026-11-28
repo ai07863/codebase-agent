@@ -42,3 +42,9 @@ class ChatIndex:
             out.append({"id": res["ids"][0][i], "role": meta.get("role", "user"),
                         "text": meta.get("text", "")})
         return out
+
+    def delete(self, conv_id: str) -> None:
+        try:
+            self.client.delete_collection(f"chat_{conv_id}")
+        except Exception:
+            pass

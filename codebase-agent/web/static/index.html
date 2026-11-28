@@ -289,7 +289,12 @@ html, body { -webkit-text-size-adjust: 100%; }
         <div class="card">
           <h2>分析新仓库</h2>
           <input type="text" id="repoUrl" placeholder="https://github.com/psf/requests" value="https://github.com/psf/requests">
-          <button onclick="analyzeRepo()" id="analyzeBtn">分析</button>
+          <div style="display:flex;align-items:center;gap:12px;margin-bottom:8px">
+            <button onclick="analyzeRepo()" id="analyzeBtn">分析</button>
+            <label style="font-size:12.5px;color:var(--muted);display:flex;align-items:center;gap:6px;cursor:pointer">
+              <input type="checkbox" id="repoRefresh"> 若已存在则拉取最新代码
+            </label>
+          </div>
           <div id="analyzeResult" style="margin-top:8px"></div>
         </div>
       </div>
@@ -451,19 +456,41 @@ async function apiGet(path) {
 async function analyzeRepo() {
   const btn = document.getElementById('analyzeBtn');
   const result = document.getElementById('analyzeResult');
+  const refresh = !!(document.getElementById('repoRefresh') && document.getElementById('repoRefresh').checked);
   btn.disabled = true;
   btn.textContent = '分析中...';
-  result.innerHTML = '<span class="status-badge status-ok">克隆并解析中...</span>';
+  result.innerHTML = '<span class="status-badge status-ok">已提交任务，克隆并解析中...</span>';
   try {
-    const data = await apiPost('/repos/analyze', {repo_url: document.getElementById('repoUrl').value});
+    const submitted = await apiPost('/repos/analyze/async', {
+      repo_url: document.getElementById('repoUrl').value,
+      refresh: refresh,
+    });
+    let data = null;
+    while (true) {
+      await new Promise(r => setTimeout(r, 1200));
+      const task = await apiGet(`/tasks/${encodeURIComponent(submitted.task_id)}`);
+      if (task.status === 'done') {
+        data = task.result;
+        break;
+      }
+      if (task.status === 'failed') {
+        throw new Error(task.error || '分析失败');
+      }
+      result.innerHTML = `<span class="status-badge status-ok">${escapeHtml(task.repo_name)}：${task.status === 'running' ? '正在解析与构建索引...' : '排队中...'}</span>`;
+    }
+    const safeName = escapeHtml(data.repo_name);
     if (data.nodes_count === 0) {
-      result.innerHTML = `<span style="color:#fb7185">⚠ ${data.repo_name}：没找到可解析的代码。当前只支持 <b>Python</b> 和 <b>Go</b> 仓库（JS/TS/Java 会被跳过）。</span>`;
+      result.innerHTML = `<span style="color:#fb7185">⚠ ${safeName}：没找到可解析的代码。当前支持 <b>Python / Go / JS / TS</b> 仓库。</span>`;
     } else {
-      result.innerHTML = `<span class="status-badge status-ok">${data.repo_name}: ${data.nodes_count} 个函数/类已索引</span>`;
+      result.innerHTML = `<span class="status-badge status-ok">${safeName}: ${Number(data.nodes_count) || 0} 个函数/类已索引</span>`;
     }
     loadRepos();
   } catch(e) {
-    result.innerHTML = `<span style="color:#e74c3c">❌ ${e.message}</span>`;
+    result.innerHTML = '';
+    const span = document.createElement('span');
+    span.style.color = '#e74c3c';
+    span.textContent = '❌ ' + e.message;
+    result.appendChild(span);
   } finally {
     btn.disabled = false;
     btn.textContent = '分析';
@@ -477,11 +504,19 @@ async function loadRepos() {
     if (repos.length === 0) {
       list.innerHTML = '<li style="color:#888">暂无分析过的仓库</li>';
     } else {
-      list.innerHTML = repos.map(r => `<li><span class="repo-name">${r.name}</span><span class="repo-count">${r.nodes_count != null ? r.nodes_count + ' 个节点' : '未加载索引'}</span></li>`).join('');
+      list.innerHTML = repos.map(r => {
+        const safeName = escapeHtml(r.name);
+        const countLabel = r.nodes_count != null ? `${Number(r.nodes_count)} 个节点` : '未加载索引';
+        return `<li><span class="repo-name">${safeName}</span><span class="repo-count">${countLabel}</span></li>`;
+      }).join('');
     }
     const sel1 = document.getElementById('qaRepo');
     const sel2 = document.getElementById('graphRepo');
-    const opts = repos.map(r => `<option value="${r.name}">${r.name}${r.nodes_count != null ? ' (' + r.nodes_count + ')' : ''}</option>`).join('');
+    const opts = repos.map(r => {
+      const safeName = escapeHtml(r.name);
+      const suffix = r.nodes_count != null ? ' (' + Number(r.nodes_count) + ')' : '';
+      return `<option value="${safeName}">${safeName}${suffix}</option>`;
+    }).join('');
     sel1.innerHTML = '<option value="">选择仓库...</option>' + opts;
     sel2.innerHTML = '<option value="">选择仓库...</option>' + opts;
   } catch(e) {
@@ -490,7 +525,12 @@ async function loadRepos() {
 }
 
 function escapeHtml(text) {
-  return String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return String(text)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function sanitizeHtml(html) {
@@ -702,7 +742,11 @@ async function openMetrics() {
     const m = await apiGet('/metrics/summary?days=7');
     body.innerHTML = renderMetrics(m);
   } catch (e) {
-    body.innerHTML = '<div style="padding:12px;color:#e74c3c">加载失败: ' + e.message + '</div>';
+    body.innerHTML = '';
+    const err = document.createElement('div');
+    err.style.cssText = 'padding:12px;color:#e74c3c';
+    err.textContent = '加载失败: ' + e.message;
+    body.appendChild(err);
   }
 }
 
@@ -802,7 +846,7 @@ function appendMessage(paneId, role, content) {
   return bubble;
 }
 
-function addFeedback(bubble, repo, question) {
+function addFeedback(bubble, repo, question, convId, traceId) {
   const bar = document.createElement('div');
   bar.className = 'feedback-bar';
   const mk = (label, rating) => {
@@ -812,7 +856,13 @@ function addFeedback(bubble, repo, question) {
     b.textContent = label;
     b.onclick = async () => {
       try {
-        await apiPost('/feedback', { repo: repo, question: question, rating: rating });
+        await apiPost('/feedback', {
+          repo: repo,
+          conversation_id: convId || null,
+          trace_id: traceId || null,
+          question: question,
+          rating: rating,
+        });
         bar.querySelectorAll('.fb-btn').forEach(x => x.classList.remove('active'));
         b.classList.add('active');
       } catch (e) { console.error(e); }
@@ -932,14 +982,65 @@ async function askQuestion(paneId) {
     body.context_conversation_id = paneState.A.convId;
   }
   try {
-    const data = await apiPost(`/repos/${repo}/query`, body);
+    const resp = await fetch(API + `/repos/${encodeURIComponent(repo)}/query/stream`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body),
+    });
+    if (!resp.ok) {
+      const err = await resp.json().catch(() => ({detail: resp.statusText}));
+      throw new Error(err.detail || resp.statusText);
+    }
     const bubble = document.createElement('div');
     bubble.className = 'chat-msg chat-a';
-    bubble.innerHTML = renderAnswer(data.answer);
     pending.replaceWith(bubble);
+
+    let fullText = '';
+    let traceId = null;
+    let finalConvId = paneState[paneId].convId;
+
+    if (resp.body && resp.headers.get('content-type') && resp.headers.get('content-type').includes('text/event-stream')) {
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buf = '';
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const parts = buf.split('\n\n');
+        buf = parts.pop() || '';
+        for (const part of parts) {
+          const line = part.split('\n').find(l => l.startsWith('data: '));
+          if (!line) continue;
+          try {
+            const ev = JSON.parse(line.slice(6));
+            if (ev.type === 'chunk' && ev.content) {
+              fullText += ev.content;
+              bubble.innerHTML = renderAnswer(fullText);
+              box.scrollTop = box.scrollHeight;
+            } else if (ev.type === 'done') {
+              traceId = ev.trace_id || null;
+              if (ev.conversation_id) finalConvId = ev.conversation_id;
+            } else if (ev.type === 'error') {
+              throw new Error(ev.detail || '流式输出异常');
+            }
+          } catch (parseErr) {
+            if (parseErr instanceof SyntaxError) continue;
+            throw parseErr;
+          }
+        }
+      }
+    } else {
+      const data = await resp.json();
+      fullText = data.answer || '';
+      traceId = data.trace_id || null;
+      if (data.conversation_id) finalConvId = data.conversation_id;
+    }
+
+    bubble.innerHTML = renderAnswer(fullText);
     linkifyFileRefs(bubble);
     await renderMermaidBlocks(bubble);
-    addFeedback(bubble, repo, q);
+    addFeedback(bubble, repo, q, finalConvId, traceId);
     loadConversations();
     mascotState('happy');
   } catch(e) {
@@ -964,7 +1065,11 @@ async function analyzePR() {
     box.innerHTML = renderAnswer(data.markdown_report);
     result.appendChild(box);
   } catch(e) {
-    result.innerHTML = `<span style="color:#e74c3c">❌ ${e.message}</span>`;
+    result.innerHTML = '';
+    const err = document.createElement('span');
+    err.style.color = '#e74c3c';
+    err.textContent = '❌ ' + e.message;
+    result.appendChild(err);
   } finally {
     btn.disabled = false;
     btn.textContent = '分析 PR';

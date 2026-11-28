@@ -36,16 +36,22 @@ def hybrid_search(
     embedder: Embedder,
     k: int = 5,
 ) -> list:
-    rank_lists = [
-        ast_index.search_by_name(query),
-        vector_store.search(query, embedder, k),
-        ast_index.bm25.search(query, k),
-    ]
+    pool_k = max(k * 2, 10)
+    ast_hits = ast_index.search_by_name(query)[:pool_k]
+    vec_hits = vector_store.search(query, embedder, pool_k)
+    bm25_hits = ast_index.bm25.search(query, pool_k)
+    rank_lists = [ast_hits, vec_hits, bm25_hits]
+
     representatives: dict[str, object] = {}
     for results in rank_lists:
         for result in results:
             representatives.setdefault(result.node_id, result)
 
     fused = _reciprocal_rank_fusion(rank_lists)
+    # Give exact AST symbol matches a small boost so direct name lookups win ties.
+    for hit in ast_hits:
+        if getattr(hit, "score", 0.0) >= 3.0 and hit.node_id in fused:
+            fused[hit.node_id] += 1.0 / (_RRF_K + 1)
+
     ordered = sorted(fused, key=lambda node_id: fused[node_id], reverse=True)
     return [replace(representatives[node_id], score=fused[node_id]) for node_id in ordered[:k]]

@@ -55,7 +55,7 @@ def _files(raw, n=3):
     out = []
     for it in items[:n]:
         if isinstance(it, dict):
-            out.append(str(it.get("file_path") or it.get("name") or "?"))
+            out.append(str(it.get("file_path") or it.get("file") or it.get("name") or "?"))
         else:
             out.append(str(it))
     return out
@@ -94,16 +94,26 @@ def build_report(traces, fbs, days):
              f"| 好评率 | {_pct_str(good)} |",
              f"| 路由分布 | {', '.join(f'{k}:{v}' for k, v in sorted(routes.items())) or '-'} |"]
 
-    index = {}
+    trace_by_id = {}
+    by_conv_q = {}
+    by_repo_q = {}
     for t in traces:
-        index[(t.get("conversation_id"), t.get("question"))] = t
+        if t.get("id") is not None:
+            trace_by_id[t["id"]] = t
+        by_conv_q[(t.get("conversation_id"), t.get("question"))] = t
+        by_repo_q[(t.get("repo"), t.get("question"))] = t
 
     bad = [f for f in fbs if (f.get("rating") or 0) < 0]
     lines += ["", f"## 坏例（👎 {len(bad)} 条）", ""]
     if not bad:
         lines.append("本周没有差评。")
     for f in bad:
-        t = index.get((f.get("conversation_id"), f.get("question"))) or {}
+        t = (
+            trace_by_id.get(f.get("trace_id"))
+            or by_conv_q.get((f.get("conversation_id"), f.get("question")))
+            or by_repo_q.get((f.get("repo"), f.get("question")))
+            or {}
+        )
         files = _files(t.get("retrieved"))
         lines.append(f"- **{f.get('question') or '(无问题)'}**")
         lines.append(f"  - 仓库 `{f.get('repo') or t.get('repo') or '-'}`，时间 {f.get('ts')}")

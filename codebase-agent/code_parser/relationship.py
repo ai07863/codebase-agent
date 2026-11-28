@@ -1,5 +1,79 @@
-from collections import Counter
+from collections import Counter, defaultdict
+from pathlib import Path
 from code_parser.ast_parser import CodeNode
+
+
+_AMBIGUOUS_GENERIC_NAMES = {
+    "__init__", "__str__", "__repr__", "__call__", "__len__", "__iter__",
+    "get", "set", "run", "close", "open", "read", "write", "update", "delete",
+    "add", "remove", "pop", "clear", "copy", "items", "keys", "values", "format",
+    "start", "stop", "init", "reset", "validate", "parse", "render", "handle",
+    "String", "Error", "Close", "Read", "Write", "ServeHTTP",
+}
+
+
+def _module_tokens(file_path: str) -> set[str]:
+    p = Path(file_path.replace("\\", "/"))
+    tokens = {p.stem.lower()}
+    if p.parent.name and p.parent.name != ".":
+        tokens.add(p.parent.name.lower())
+    dotted = p.with_suffix("").as_posix().replace("/", ".").lower()
+    tokens.add(dotted)
+    return {t for t in tokens if t and t != "__init__"}
+
+
+def _import_matches(caller: CodeNode, target: CodeNode) -> bool:
+    imports = getattr(caller, "imports", None) or []
+    if not imports:
+        return False
+    joined = "\n".join(imports).lower()
+    if target.name.lower() in joined:
+        return True
+    parent_cls = (getattr(target, "parent_class", "") or "").lower()
+    if parent_cls and parent_cls in joined:
+        return True
+    return any(tok in joined for tok in _module_tokens(target.file_path))
+
+
+def resolve_call_targets(caller: CodeNode, call_name: str,
+                         by_name: dict[str, list[CodeNode]],
+                         strict: bool = True) -> list[CodeNode]:
+    """Resolve a call site to candidate CodeNodes using same-file and import hints."""
+    candidates = [c for c in by_name.get(call_name, []) if c.node_id != caller.node_id]
+    if not candidates:
+        return []
+    if len(candidates) == 1:
+        return candidates
+
+    same_file = [c for c in candidates if c.file_path == caller.file_path]
+    if same_file:
+        return same_file
+
+    imported = [c for c in candidates if _import_matches(caller, c)]
+    if imported:
+        return imported
+
+    if strict and call_name in _AMBIGUOUS_GENERIC_NAMES:
+        return []
+    return candidates
+
+
+def find_callers_for_node(nodes: list[CodeNode], target: CodeNode) -> list[CodeNode]:
+    """Find nodes that call a specific target node after scope/import disambiguation."""
+    by_name: dict[str, list[CodeNode]] = defaultdict(list)
+    for n in nodes:
+        by_name[n.name].append(n)
+    if target.node_id not in {n.node_id for n in by_name[target.name]}:
+        by_name[target.name].append(target)
+
+    callers: list[CodeNode] = []
+    for node in nodes:
+        if node.node_id == target.node_id or target.name not in node.calls:
+            continue
+        resolved = resolve_call_targets(node, target.name, by_name, strict=True)
+        if any(r.node_id == target.node_id for r in resolved):
+            callers.append(node)
+    return callers
 
 
 def build_project_map(nodes: list[CodeNode], max_files: int = 60) -> str:
@@ -34,17 +108,16 @@ def _file_of(nodes: list[CodeNode]) -> dict[str, str]:
 
 
 def file_level_edges(nodes: list[CodeNode]) -> list[dict]:
-    defined = {n.name for n in nodes}
-    files = _file_of(nodes)
+    by_name: dict[str, list[CodeNode]] = defaultdict(list)
+    for n in nodes:
+        by_name[n.name].append(n)
     counts: Counter = Counter()
     for node in nodes:
         for call in node.calls:
-            if call not in defined:
-                continue
-            target_file = files.get(call)
-            if not target_file or target_file == node.file_path:
-                continue
-            counts[(node.file_path, target_file)] += 1
+            targets = resolve_call_targets(node, call, by_name, strict=True)
+            target_files = {t.file_path for t in targets if t.file_path and t.file_path != node.file_path}
+            for tf in target_files:
+                counts[(node.file_path, tf)] += 1
     return [{"source": s, "target": t, "count": c} for (s, t), c in sorted(counts.items())]
 
 

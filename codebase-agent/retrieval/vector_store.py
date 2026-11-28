@@ -9,15 +9,24 @@ from embedding.embedder import Embedder
 _EMBED_MAX_CHARS = 2000
 _CHUNK_CHARS = 1200
 _CHUNK_OVERLAP = 200
+_EMBED_BATCH_SIZE = 256
+_CHROMA_BATCH_SIZE = 1000
+
+
+def _batched(items: list, size: int):
+    for i in range(0, len(items), size):
+        yield items[i:i + size]
 
 
 def _node_text(node: CodeNode) -> str:
-    parts = [node.name, node.signature, node.docstring, node.body]
+    parent = getattr(node, "parent_class", "") or ""
+    parts = [node.file_path, parent, node.name, node.signature, node.docstring, node.body]
     return "\n".join(p for p in parts if p)[:_EMBED_MAX_CHARS]
 
 
 def _node_full_text(node: CodeNode) -> str:
-    parts = [node.name, node.signature, node.docstring, node.body]
+    parent = getattr(node, "parent_class", "") or ""
+    parts = [node.file_path, parent, node.name, node.signature, node.docstring, node.body]
     return "\n".join(p for p in parts if p)
 
 
@@ -79,33 +88,37 @@ class VectorStore:
         ids = [entry[0] for entry in entries]
         hashes = {cid: _chunk_hash(model_name, chunk) for cid, _node, chunk in entries}
 
-        existing = self.collection.get(ids=ids, include=["metadatas"])
         existing_hash: dict[str, str | None] = {}
-        metas = existing.get("metadatas") or []
-        for i, existing_id in enumerate(existing.get("ids", [])):
-            meta = metas[i] if i < len(metas) else {}
-            existing_hash[existing_id] = (meta or {}).get("hash")
+        for id_batch in _batched(ids, _CHROMA_BATCH_SIZE):
+            existing = self.collection.get(ids=id_batch, include=["metadatas"])
+            metas = existing.get("metadatas") or []
+            for i, existing_id in enumerate(existing.get("ids", [])):
+                meta = metas[i] if i < len(metas) else {}
+                existing_hash[existing_id] = (meta or {}).get("hash")
 
         to_embed = [entry for entry in entries if existing_hash.get(entry[0]) != hashes[entry[0]]]
-        if to_embed:
-            vectors = embedder.encode([entry[2] for entry in to_embed])
+        for batch in _batched(to_embed, _EMBED_BATCH_SIZE):
+            vectors = embedder.encode([entry[2] for entry in batch])
             self.collection.upsert(
-                ids=[entry[0] for entry in to_embed],
+                ids=[entry[0] for entry in batch],
                 embeddings=vectors,
                 metadatas=[{"type": entry[1].type, "name": entry[1].name,
                             "file_path": entry[1].file_path, "start_line": entry[1].start_line,
                             "end_line": entry[1].end_line, "node_id": entry[1].node_id,
-                            "hash": hashes[entry[0]]} for entry in to_embed],
+                            "hash": hashes[entry[0]]} for entry in batch],
             )
 
         keep = set(ids)
         try:
-            all_ids = set(self.collection.get()["ids"])
+            all_ids = set(self.collection.get(include=[])["ids"])
         except Exception:
-            all_ids = set()
-        stale = all_ids - keep
-        if stale:
-            self.collection.delete(ids=list(stale))
+            try:
+                all_ids = set(self.collection.get()["ids"])
+            except Exception:
+                all_ids = set()
+        stale = list(all_ids - keep)
+        for stale_batch in _batched(stale, _CHROMA_BATCH_SIZE):
+            self.collection.delete(ids=stale_batch)
 
     def search(self, query: str, embedder: Embedder, k: int = 5) -> list[SearchResult]:
         if self.collection.count() == 0:
