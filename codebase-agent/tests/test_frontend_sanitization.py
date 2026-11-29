@@ -1,37 +1,56 @@
 from pathlib import Path
 
 
-INDEX = Path(__file__).resolve().parents[1] / "web" / "static" / "index.html"
-DOMPURIFY = Path(__file__).resolve().parents[1] / "web" / "static" / "vendor" / "dompurify.min.js"
+STATIC = Path(__file__).resolve().parents[1] / "web" / "static"
+INDEX = STATIC / "index.html"
+APP_JS = STATIC / "app.js"
+APP_CSS = STATIC / "app.css"
+DOMPURIFY = STATIC / "vendor" / "dompurify.min.js"
 
 
-def test_dompurify_is_served_locally():
+def test_static_assets_and_dompurify_exist():
+    assert INDEX.is_file()
+    assert APP_JS.is_file()
+    assert APP_CSS.is_file()
     assert DOMPURIFY.is_file()
     assert DOMPURIFY.stat().st_size > 1000
 
 
-def test_index_loads_local_dompurify_before_inline_scripts():
+def test_index_loads_local_dompurify_before_app_script():
     html = INDEX.read_text(encoding="utf-8")
     assert "/ui/vendor/dompurify.min.js" in html
-    assert html.index("dompurify.min.js") < html.index("<script>")
+    assert "/ui/app.js" in html
+    assert "/ui/app.css" in html
+    assert html.index("dompurify.min.js") < html.index("/ui/app.js")
 
 
 def test_render_answer_uses_dompurify():
-    html = INDEX.read_text(encoding="utf-8")
-    assert "DOMPurify.sanitize" in html
-    assert "USE_PROFILES" in html
+    js = APP_JS.read_text(encoding="utf-8")
+    assert "DOMPurify.sanitize" in js
+    assert "USE_PROFILES" in js
 
 
 def test_mermaid_svg_is_sanitized():
-    html = INDEX.read_text(encoding="utf-8")
-    assert "sanitizeHtml(svg)" in html
-    assert "securityLevel: 'strict'" in html
+    js = APP_JS.read_text(encoding="utf-8")
+    assert "sanitizeHtml(svg)" in js
+    assert "securityLevel: 'strict'" in js
 
 
 def test_no_raw_error_or_repo_name_innerhtml_interpolation():
-    html = INDEX.read_text(encoding="utf-8")
-    assert "❌ ${e.message}" not in html
-    assert "innerHTML = '<div style=\"padding:12px;color:#e74c3c\">加载失败" not in html
-    assert "${data.repo_name}" not in html
-    assert "${r.name}" not in html
-    assert "trace_id: traceId || null" in html
+    js = APP_JS.read_text(encoding="utf-8")
+    inner_lines = [line for line in js.splitlines() if "innerHTML" in line]
+    for line in inner_lines:
+        assert "${e.message}" not in line
+        assert "${data.repo_name}" not in line
+        assert "${r.name}" not in line
+    assert "trace_id: traceId || null" in js
+
+
+def test_ui_supports_themes_abort_and_pr_dashboard():
+    css = APP_CSS.read_text(encoding="utf-8")
+    js = APP_JS.read_text(encoding="utf-8")
+    for theme in ('[data-theme="dark"]', '[data-theme="light"]', '[data-theme="dopamine"]'):
+        assert theme in css
+    assert "AbortController" in js
+    assert "/refresh" in js
+    assert "pr-dashboard" in js

@@ -419,6 +419,16 @@ def get_task(task_id: str):
         return dict(task)
 
 
+@app.post("/repos/{repo_name}/refresh")
+def refresh_repo_async(repo_name: str):
+    target = _ensure_repo(repo_name)
+    origin = read_origin(target)
+    if not origin:
+        raise HTTPException(status_code=400, detail=f"Repository '{repo_name}' has no readable origin")
+    req = AnalyzeRequest(repo_url=origin, refresh=True)
+    return analyze_repo_async(req)
+
+
 @app.get("/repos", response_model=list[RepoInfo])
 def list_repos():
     repos_dir = Path(settings.repos_dir)

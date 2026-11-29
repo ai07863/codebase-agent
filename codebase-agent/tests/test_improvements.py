@@ -365,3 +365,10 @@ def test_web_async_analyze_and_stream_query(monkeypatch, tmp_path: Path):
     done_ev = next(e for e in events if e["type"] == "done")
     assert chunks == "Hello world"
     assert done_ev["trace_id"] is not None
+
+    # Repo refresh endpoint reads origin and enqueues async refresh task
+    monkeypatch.setattr(web_main, "read_origin", lambda p: "https://github.com/psf/requests.git")
+    rresp = client.post("/repos/demo/refresh")
+    assert rresp.status_code == 200
+    assert rresp.json()["status"] == "queued"
+    assert "task_id" in rresp.json()
