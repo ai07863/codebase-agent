@@ -5,7 +5,7 @@
 const API = window.location.origin;
 
 // ===== State =====
-let currentTheme = 'dark';
+let currentTheme = 'dopamine';
 let activeRepo = '';
 let repoListCache = [];
 let conversations = [];
@@ -16,6 +16,7 @@ const paneState = {
 };
 let focusedPane = 'A';
 let singlePane = false;
+let selectedModel = '';
 
 // Viewer state
 let viewerState = { repo: '', path: '', start: 1, end: 0, firstLine: 1, totalLines: 0, content: '' };
@@ -136,27 +137,13 @@ async function apiDelete(path) {
 }
 
 // ===== Theme & Navigation =====
-function initMermaid(theme) {
+function initMermaid() {
   if (!window.mermaid) return;
   mermaid.initialize({
     startOnLoad: false,
-    theme: theme === 'light' ? 'default' : 'dark',
+    theme: 'dark',
     securityLevel: 'strict',
   });
-}
-
-function setTheme(theme) {
-  const valid = ['dark', 'light', 'dopamine'].includes(theme) ? theme : 'dark';
-  currentTheme = valid;
-  document.documentElement.dataset.theme = valid;
-  document.querySelectorAll('.theme-btn').forEach(btn => {
-    btn.classList.toggle('active', btn.dataset.themeBtn === valid);
-  });
-  try { localStorage.setItem('cba.theme', valid); } catch (e) {}
-  initMermaid(valid);
-  if (graphCache && document.getElementById('tab-graph').classList.contains('active')) {
-    renderCurrentGraph();
-  }
 }
 
 function switchTab(name) {
@@ -217,7 +204,16 @@ async function analyzeRepo() {
   const url = (document.getElementById('repoUrl').value || '').trim();
   const branch = (document.getElementById('repoBranch').value || '').trim();
   const refresh = !!document.getElementById('repoRefresh').checked;
-  if (!url) return;
+  const subdir = ((document.getElementById('repoSubdir') || {}).value || '').trim();
+  const localPath = ((document.getElementById('repoLocalPath') || {}).value || '').trim();
+  const parseCsv = (id) => ((document.getElementById(id) || {}).value || '')
+    .split(',').map(s => s.trim()).filter(Boolean);
+  const excludePatterns = parseCsv('repoExclude');
+  const languages = parseCsv('repoLanguages');
+  if (!url && !localPath) {
+    showToast('请输入 GitHub 仓库地址或本地目录路径');
+    return;
+  }
 
   btn.disabled = true;
   btn.textContent = '分析中...';
@@ -227,6 +223,10 @@ async function analyzeRepo() {
   try {
     const payload = { repo_url: url, refresh: refresh };
     if (branch) payload.branch = branch;
+    if (localPath) payload.local_path = localPath;
+    if (subdir) payload.subdir = subdir;
+    if (excludePatterns.length) payload.exclude_patterns = excludePatterns;
+    if (languages.length) payload.languages = languages;
     const submitted = await apiPost('/repos/analyze/async', payload);
     setAnalyzeProgress(true, `${submitted.repo_name}：正在克隆、AST 解析与构建向量索引...`, 52);
 
@@ -240,7 +240,7 @@ async function analyzeRepo() {
 
     const safeName = escapeHtml(data.repo_name);
     if (data.nodes_count === 0) {
-      result.innerHTML = `<span class="badge badge-warn">⚠ ${safeName}：未找到可解析代码（支持 Python / Go / JS / TS）</span>`;
+      result.innerHTML = `<span class="badge badge-warn">⚠ ${safeName}：未找到可解析代码（支持 Python / Go / JS / TS / Java / Rust / C++）</span>`;
     } else {
       result.innerHTML = `<span class="badge badge-ok">✓ ${safeName}：已索引 ${Number(data.nodes_count) || 0} 个代码节点</span>`;
     }
@@ -333,6 +333,11 @@ function renderRepoList() {
     gBtn.textContent = '依赖图';
     gBtn.onclick = () => { setActiveRepo(r.name, { skipGraphReload: true }); switchTab('graph'); loadGraph(); };
 
+    const stBtn = document.createElement('button');
+    stBtn.className = 'btn-ghost btn-xs';
+    stBtn.textContent = '状态';
+    stBtn.onclick = () => openIndexStatus(r.name);
+
     const refBtn = document.createElement('button');
     refBtn.className = 'btn-ghost btn-xs';
     refBtn.textContent = '刷新';
@@ -343,7 +348,7 @@ function renderRepoList() {
     delBtn.textContent = '删除';
     delBtn.onclick = () => deleteRepo(r.name);
 
-    actions.append(qaBtn, gBtn, refBtn, delBtn);
+    actions.append(qaBtn, gBtn, stBtn, refBtn, delBtn);
     li.append(meta, actions);
     list.appendChild(li);
   });
@@ -601,6 +606,244 @@ async function openViewer(path, start, end, repoOverride) {
     err.style.cssText = 'padding:14px;color:var(--danger)';
     err.textContent = '无法打开文件：' + e.message;
     body.appendChild(err);
+  }
+}
+
+// ===== Index Status & Search Debug Modals =====
+let statusModalRepo = '';
+
+function closeIndexStatus() {
+  const m = document.getElementById('indexStatusModal');
+  if (m) m.classList.remove('open');
+}
+
+async function openIndexStatus(repoName) {
+  statusModalRepo = repoName;
+  const modal = document.getElementById('indexStatusModal');
+  const title = document.getElementById('indexStatusTitle');
+  const body = document.getElementById('indexStatusBody');
+  if (!modal || !body) return;
+  title.textContent = `📦 索引状态诊断：${repoName}`;
+  body.textContent = '加载索引元数据中...';
+  modal.classList.add('open');
+
+  try {
+    const m = await apiGet(`/repos/${encodeURIComponent(repoName)}/index-status`);
+    body.innerHTML = '';
+
+    const badges = document.createElement('div');
+    badges.className = 'pr-pill-row';
+    const addBadge = (text, cls) => {
+      const sp = document.createElement('span');
+      sp.className = 'badge ' + cls;
+      sp.textContent = text;
+      badges.appendChild(sp);
+    };
+    addBadge(m.stale ? '索引已过期' : '索引最新', m.stale ? 'badge-warn' : 'badge-ok');
+    addBadge(m.cached ? '磁盘缓存有效' : '尚无完整缓存', m.cached ? 'badge-primary' : 'badge');
+    addBadge(m.in_memory ? '内存已加载' : '按需冷加载', m.in_memory ? 'badge-ok' : 'badge');
+    if (m.is_local) addBadge('本地目录挂载', 'badge-primary');
+    body.appendChild(badges);
+
+    const grid = document.createElement('div');
+    grid.className = 'kpi-grid';
+    grid.style.marginTop = '12px';
+    const cells = [
+      ['节点总数', String(m.nodes_count ?? 0)],
+      ['已解析 / 总文件', `${m.files_parsed ?? 0} / ${m.files_total ?? 0}`],
+      ['增量复用 / 重解析', `${m.reused_files ?? 0} / ${m.reparsed_files ?? 0}`],
+      ['解析失败文件', String((m.failed_files || []).length)],
+    ];
+    cells.forEach(([k, v]) => {
+      const card = document.createElement('div');
+      card.className = 'kpi-card';
+      const kl = document.createElement('div');
+      kl.className = 'kpi-label';
+      kl.textContent = k;
+      const kv = document.createElement('div');
+      kv.className = 'kpi-value';
+      kv.textContent = v;
+      card.append(kl, kv);
+      grid.appendChild(card);
+    });
+    body.appendChild(grid);
+
+    const infoCard = document.createElement('div');
+    infoCard.className = 'card';
+    infoCard.style.marginTop = '12px';
+    const scope = m.scope || {};
+    const rows = [
+      ['当前 Commit SHA', m.commit_sha || '（非 Git 目录）'],
+      ['已索引 Commit SHA', m.indexed_commit_sha || '—'],
+      ['最近索引时间', m.indexed_at ? new Date(m.indexed_at).toLocaleString() : '—'],
+      ['Embedding 模型', m.embedding_model || '—'],
+      ['子目录范围', scope.subdir || '整个仓库'],
+      ['限定语言', (scope.languages || []).length ? scope.languages.join(', ') : '自动识别全部'],
+      ['排除模式', (scope.exclude_patterns || []).length ? scope.exclude_patterns.join(', ') : '无'],
+    ];
+    const tbl = document.createElement('table');
+    tbl.className = 'data-table';
+    const tb = document.createElement('tbody');
+    rows.forEach(([label, val]) => {
+      const tr = document.createElement('tr');
+      const td1 = document.createElement('td');
+      td1.style.width = '180px';
+      td1.style.color = 'var(--muted)';
+      td1.textContent = label;
+      const td2 = document.createElement('td');
+      td2.className = 'mono';
+      td2.textContent = val;
+      tr.append(td1, td2);
+      tb.appendChild(tr);
+    });
+    tbl.appendChild(tb);
+    infoCard.appendChild(tbl);
+    body.appendChild(infoCard);
+
+    if (Array.isArray(m.failed_files) && m.failed_files.length) {
+      const failCard = document.createElement('div');
+      failCard.className = 'card';
+      failCard.style.marginTop = '12px';
+      const fh = document.createElement('div');
+      fh.className = 'card-head';
+      const ft = document.createElement('h2');
+      ft.textContent = `解析失败文件明细（${m.failed_files.length}）`;
+      fh.appendChild(ft);
+      failCard.appendChild(fh);
+      const ftbl = document.createElement('table');
+      ftbl.className = 'data-table';
+      ftbl.innerHTML = '<thead><tr><th>文件</th><th>错误原因</th></tr></thead><tbody></tbody>';
+      const ftb = ftbl.querySelector('tbody');
+      m.failed_files.slice(0, 50).forEach(f => {
+        const tr = document.createElement('tr');
+        const td1 = document.createElement('td');
+        td1.className = 'mono';
+        td1.textContent = f.path || '';
+        const td2 = document.createElement('td');
+        td2.style.color = 'var(--danger)';
+        td2.textContent = f.error || '';
+        tr.append(td1, td2);
+        ftb.appendChild(tr);
+      });
+      failCard.appendChild(ftbl);
+      body.appendChild(failCard);
+    }
+  } catch (e) {
+    body.textContent = '获取索引状态失败：' + e.message;
+  }
+}
+
+async function rebuildRepoFromStatus() {
+  if (!statusModalRepo) return;
+  const btn = document.getElementById('indexRebuildBtn');
+  await refreshRepo(statusModalRepo, btn);
+  await openIndexStatus(statusModalRepo);
+}
+
+function closeSearchDebug() {
+  const m = document.getElementById('searchDebugModal');
+  if (m) m.classList.remove('open');
+}
+
+function openSearchDebug() {
+  if (!activeRepo) { showToast('请先在顶部选择一个已分析仓库'); return; }
+  const modal = document.getElementById('searchDebugModal');
+  const title = document.getElementById('searchDebugTitle');
+  if (!modal) return;
+  title.textContent = `🔍 混合检索调试台：${activeRepo}`;
+  modal.classList.add('open');
+  const inp = document.getElementById('searchDebugInput');
+  if (inp) inp.focus();
+}
+
+async function runSearchDebug() {
+  if (!activeRepo) { showToast('请先选择仓库'); return; }
+  const inp = document.getElementById('searchDebugInput');
+  const kSel = document.getElementById('searchDebugK');
+  const btn = document.getElementById('searchDebugBtn');
+  const body = document.getElementById('searchDebugBody');
+  const q = (inp.value || '').trim();
+  if (!q) return;
+
+  btn.disabled = true;
+  btn.textContent = '检索中...';
+  body.textContent = '正在执行四路混合检索...';
+  try {
+    const res = await apiPost(`/repos/${encodeURIComponent(activeRepo)}/search/debug`, {
+      query: q,
+      k: Number(kSel.value || 5),
+    });
+    body.innerHTML = '';
+
+    const meta = document.createElement('div');
+    meta.className = 'pr-pill-row';
+    const r1 = document.createElement('span');
+    r1.className = 'badge badge-primary';
+    r1.textContent = `路由判定：${res.route || 'default'}`;
+    const r2 = document.createElement('span');
+    r2.className = 'badge';
+    r2.textContent = res.overview ? '总览意图' : '局部/细节意图';
+    meta.append(r1, r2);
+    body.appendChild(meta);
+
+    const grid = document.createElement('div');
+    grid.className = 'debug-grid';
+    const channels = [
+      ['fused', '🏆 RRF 融合最终排序'],
+      ['ast', '🌳 AST 符号匹配'],
+      ['vector', '🧠 向量语义召回'],
+      ['bm25', '📝 BM25 词法召回'],
+    ];
+    channels.forEach(([key, label]) => {
+      const col = document.createElement('div');
+      col.className = 'debug-col';
+      const hits = res[key] || [];
+      const ct = document.createElement('div');
+      ct.className = 'debug-col-title';
+      const s1 = document.createElement('span');
+      s1.textContent = label;
+      const s2 = document.createElement('span');
+      s2.textContent = `${hits.length} 条`;
+      ct.append(s1, s2);
+      col.appendChild(ct);
+
+      if (!hits.length) {
+        const empty = document.createElement('div');
+        empty.style.cssText = 'font-size:12px;color:var(--muted)';
+        empty.textContent = '无命中';
+        col.appendChild(empty);
+      } else {
+        hits.forEach((h, idx) => {
+          const item = document.createElement('div');
+          item.className = 'debug-hit';
+          item.onclick = () => {
+            closeSearchDebug();
+            openViewer(h.file_path, h.start_line || 1, h.end_line || 0, activeRepo);
+          };
+          const nameEl = document.createElement('div');
+          nameEl.style.fontWeight = '600';
+          nameEl.textContent = `#${idx + 1} ${h.name || '(module)'}`;
+          const mEl = document.createElement('div');
+          mEl.className = 'debug-hit-meta';
+          const loc = document.createElement('span');
+          loc.textContent = `${h.file_path}:${h.start_line || 1}`;
+          const sc = document.createElement('span');
+          sc.textContent = h.similarity !== undefined
+            ? `sim=${h.similarity} (dist=${h.score})`
+            : `score=${h.score}`;
+          mEl.append(loc, sc);
+          item.append(nameEl, mEl);
+          col.appendChild(item);
+        });
+      }
+      grid.appendChild(col);
+    });
+    body.appendChild(grid);
+  } catch (e) {
+    body.textContent = '检索调试失败：' + e.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '执行检索';
   }
 }
 
@@ -894,6 +1137,53 @@ function appendMessage(paneId, role, content) {
   return bubble;
 }
 
+function addCitations(bubble, repo, citations, commitSha) {
+  if (!Array.isArray(citations) || !citations.length) return;
+  const det = document.createElement('details');
+  det.className = 'citations-box';
+  const sum = document.createElement('summary');
+  const title = document.createElement('span');
+  title.textContent = `📎 可核对源码引用（${citations.length} 处）`;
+  sum.appendChild(title);
+  if (commitSha) {
+    const sha = document.createElement('span');
+    sha.className = 'badge mono';
+    sha.textContent = `@ ${commitSha.slice(0, 8)}`;
+    sum.appendChild(sha);
+  }
+  det.appendChild(sum);
+
+  const list = document.createElement('div');
+  list.className = 'citations-list';
+  citations.forEach(c => {
+    const item = document.createElement('div');
+    item.className = 'citation-item';
+    item.title = '点击打开源码定位到对应行号';
+    item.onclick = () => openViewer(c.file_path, c.start_line || 1, c.end_line || 0, repo);
+
+    const head = document.createElement('div');
+    head.className = 'citation-head';
+    const fn = document.createElement('strong');
+    fn.textContent = c.name || '(module)';
+    const loc = document.createElement('span');
+    loc.className = 'citation-loc';
+    const range = c.end_line ? `L${c.start_line}-L${c.end_line}` : `L${c.start_line || 1}`;
+    loc.textContent = `${c.file_path} : ${range}`;
+    head.append(fn, loc);
+    item.appendChild(head);
+
+    if (c.snippet) {
+      const sn = document.createElement('div');
+      sn.className = 'citation-snippet';
+      sn.textContent = c.snippet;
+      item.appendChild(sn);
+    }
+    list.appendChild(item);
+  });
+  det.appendChild(list);
+  bubble.appendChild(det);
+}
+
 function addFeedback(bubble, repo, question, convId, traceId) {
   const bar = document.createElement('div');
   bar.className = 'feedback-bar';
@@ -1087,6 +1377,7 @@ async function askQuestion(paneId) {
   mascotState('thinking');
 
   const body = { question: q, conversation_id: paneState[paneId].convId };
+  if (selectedModel) body.model = selectedModel;
   if (paneId === 'B' && paneState.A.convId) {
     body.context_conversation_id = paneState.A.convId;
   }
@@ -1094,7 +1385,12 @@ async function askQuestion(paneId) {
   let fullText = '';
   let traceId = null;
   let finalConvId = paneState[paneId].convId;
+  let streamStatus = 'completed';
+  let streamError = '';
+  let citations = [];
+  let commitSha = '';
   let bubble = null;
+  let statusLine = null;
 
   try {
     const resp = await fetch(API + `/repos/${encodeURIComponent(repo)}/query/stream`, {
@@ -1127,15 +1423,30 @@ async function askQuestion(paneId) {
           if (!line) continue;
           try {
             const ev = JSON.parse(line.slice(6));
-            if (ev.type === 'chunk' && ev.content) {
+            if (ev.type === 'status' && ev.message) {
+              if (!statusLine) {
+                statusLine = document.createElement('div');
+                statusLine.style.cssText = 'font-size:12px;color:var(--cyan);margin-bottom:6px;opacity:0.9';
+                bubble.prepend(statusLine);
+              }
+              statusLine.textContent = '🔎 ' + ev.message;
+              box.scrollTop = box.scrollHeight;
+            } else if (ev.type === 'chunk' && ev.content) {
               fullText += ev.content;
               bubble.innerHTML = renderAnswer(fullText);
+              statusLine = null;
               box.scrollTop = box.scrollHeight;
             } else if (ev.type === 'done') {
               traceId = ev.trace_id || null;
               if (ev.conversation_id) finalConvId = ev.conversation_id;
+              if (ev.status) streamStatus = ev.status;
+              if (ev.error) streamError = ev.error;
+              if (Array.isArray(ev.citations)) citations = ev.citations;
+              if (ev.commit_sha) commitSha = ev.commit_sha;
             } else if (ev.type === 'error') {
-              throw new Error(ev.detail || '流式输出异常');
+              streamStatus = ev.status || (fullText ? 'partial' : 'failed');
+              streamError = ev.detail || '流式输出异常';
+              if (!fullText) throw new Error(streamError);
             }
           } catch (parseErr) {
             if (parseErr instanceof SyntaxError) continue;
@@ -1148,15 +1459,26 @@ async function askQuestion(paneId) {
       fullText = data.answer || '';
       traceId = data.trace_id || null;
       if (data.conversation_id) finalConvId = data.conversation_id;
+      if (Array.isArray(data.citations)) citations = data.citations;
+      if (data.commit_sha) commitSha = data.commit_sha;
     }
 
     bubble.innerHTML = renderAnswer(fullText);
+    if (streamStatus === 'partial' || streamStatus === 'failed') {
+      const warn = document.createElement('div');
+      warn.style.cssText = 'margin-top:8px;padding:6px 10px;border-radius:6px;font-size:12px;background:rgba(251,113,133,0.16);border:1px solid rgba(251,113,133,0.45);color:var(--danger)';
+      warn.textContent = streamStatus === 'partial'
+        ? `⚠ 连接中断，以上回答不完整，未计入后续多轮上下文${streamError ? '（' + streamError + '）' : ''}`
+        : `⚠ 模型调用失败${streamError ? '（' + streamError + '）' : ''}，以上为降级检索结果，未计入多轮上下文`;
+      bubble.appendChild(warn);
+    }
     enhanceCodeBlocks(bubble);
     linkifyFileRefs(bubble);
     await renderMermaidBlocks(bubble);
+    addCitations(bubble, repo, citations, commitSha);
     addFeedback(bubble, repo, q, finalConvId, traceId);
     loadConversations();
-    mascotState('happy');
+    mascotState(streamStatus === 'completed' ? 'happy' : '');
   } catch (e) {
     if (e.name === 'AbortError') {
       if (bubble && fullText) {
@@ -1232,7 +1554,8 @@ function riskBadgeHtml(score) {
     high: ['badge-danger', '高风险'],
     medium: ['badge-warn', '中风险'],
     low: ['badge-ok', '低风险'],
-    none: ['badge', '无函数改动'],
+    unassessed: ['badge-warn', '未能充分评估'],
+    none: ['badge', '无变更'],
   };
   const [cls, label] = map[score] || ['badge', escapeHtml(score || '未知')];
   return `<span class="badge ${cls}">${label}</span>`;
@@ -1271,12 +1594,15 @@ async function analyzePR() {
     dash.className = 'pr-dashboard';
 
     // Header bar
+    const shaInfo = (data.base_sha || data.head_sha)
+      ? ` &nbsp;|&nbsp; base ${escapeHtml((data.base_sha || '-').slice(0, 10))} ← head ${escapeHtml((data.head_sha || '-').slice(0, 10))}`
+      : '';
     const head = document.createElement('div');
     head.className = 'pr-header-bar';
     head.innerHTML = `
       <div>
         <div class="pr-title">PR #${Number(data.pr_number)}：${escapeHtml(data.title)}</div>
-        <div class="pr-branches">${escapeHtml(data.repo)} &nbsp;|&nbsp; ${escapeHtml(data.base_branch)} ← ${escapeHtml(data.head_branch)}</div>
+        <div class="pr-branches">${escapeHtml(data.repo)} &nbsp;|&nbsp; ${escapeHtml(data.base_branch)} ← ${escapeHtml(data.head_branch)}${shaInfo}</div>
       </div>
       <div>${riskBadgeHtml(data.risk_score)}</div>
     `;
@@ -1294,22 +1620,28 @@ async function analyzePR() {
     `;
     dash.appendChild(kpis);
 
-    // AI summary box
-    const sumBox = document.createElement('div');
-    sumBox.className = 'pr-summary-box';
-    const sumTitle = document.createElement('h3');
-    sumTitle.textContent = '✨ AI 代码级评审总结';
-    const sumBody = document.createElement('div');
-    sumBody.className = 'chat-a';
-    sumBody.style.cssText = 'background:transparent;border:none;padding:0';
-    sumBody.innerHTML = renderAnswer(data.summary || '（未生成 AI 总结，可能是模型不可用）');
-    sumBox.append(sumTitle, sumBody);
-    dash.appendChild(sumBox);
-
-    // Changed files table
+    // ===== Section 1: Static Facts (Files + Sensitive / Unparsed pills) =====
     const filesCard = document.createElement('div');
     filesCard.className = 'card';
-    filesCard.innerHTML = '<div class="card-head"><h2>变更文件明细</h2></div>';
+    filesCard.innerHTML = '<div class="pr-section-tag">一、静态事实（Static Facts）</div><div class="card-head"><h2>变更文件明细</h2></div>';
+    if ((data.sensitive_files || []).length || (data.unparsed_files || []).length) {
+      const pills = document.createElement('div');
+      pills.className = 'pr-pill-row';
+      pills.style.marginBottom = '10px';
+      (data.sensitive_files || []).forEach(f => {
+        const sp = document.createElement('span');
+        sp.className = 'badge badge-danger mono';
+        sp.textContent = `敏感路径：${f}`;
+        pills.appendChild(sp);
+      });
+      (data.unparsed_files || []).forEach(f => {
+        const sp = document.createElement('span');
+        sp.className = 'badge badge-warn mono';
+        sp.textContent = `静态未解析：${f}`;
+        pills.appendChild(sp);
+      });
+      filesCard.appendChild(pills);
+    }
     const fTable = document.createElement('table');
     fTable.className = 'data-table';
     fTable.innerHTML = '<thead><tr><th>文件</th><th>状态</th><th>增删</th><th>触及函数</th></tr></thead><tbody></tbody>';
@@ -1340,12 +1672,18 @@ async function analyzePR() {
     filesCard.appendChild(fTable);
     dash.appendChild(filesCard);
 
-    // Impacted callers
+    // ===== Section 2: Inferred Impact & Risk Assessment =====
     const callerEntries = Object.entries(data.impacted_callers || {}).filter(([, cs]) => cs && cs.length);
+    const impactCard = document.createElement('div');
+    impactCard.className = 'card';
+    impactCard.innerHTML = '<div class="pr-section-tag">二、推断影响与风险评估（Inferred Impact）</div><div class="card-head"><h2>风险评估与下游调用方</h2></div>';
+    if (Array.isArray(data.risk_reasons) && data.risk_reasons.length) {
+      const rNote = document.createElement('div');
+      rNote.style.cssText = 'margin-bottom:8px;font-size:12.5px;color:var(--text-secondary)';
+      rNote.textContent = '评估依据：' + data.risk_reasons.join('；');
+      impactCard.appendChild(rNote);
+    }
     if (callerEntries.length) {
-      const cCard = document.createElement('div');
-      cCard.className = 'card';
-      cCard.innerHTML = '<div class="card-head"><h2>受影响的下游调用者</h2></div>';
       const ul = document.createElement('ul');
       ul.style.cssText = 'list-style:none;display:flex;flex-direction:column;gap:6px';
       callerEntries.forEach(([fn, cs]) => {
@@ -1354,9 +1692,37 @@ async function analyzePR() {
         li.innerHTML = `<span class="badge badge-warn mono">${escapeHtml(fn)}</span> &nbsp;←&nbsp; <span class="mono">${cs.map(escapeHtml).join('、')}</span>`;
         ul.appendChild(li);
       });
-      cCard.appendChild(ul);
-      dash.appendChild(cCard);
+      impactCard.appendChild(ul);
+    } else {
+      const noCall = document.createElement('div');
+      noCall.style.cssText = 'font-size:12.5px;color:var(--muted)';
+      noCall.textContent = '未检测到受影响的下游函数调用点。';
+      impactCard.appendChild(noCall);
     }
+    dash.appendChild(impactCard);
+
+    // ===== Section 3: AI Review Summary =====
+    const sumBox = document.createElement('div');
+    sumBox.className = 'pr-summary-box';
+    const sumTag = document.createElement('div');
+    sumTag.className = 'pr-section-tag';
+    sumTag.textContent = '三、AI 总结与评审建议（AI Review）';
+    const sumTitle = document.createElement('h3');
+    sumTitle.textContent = '✨ AI 代码级评审总结';
+    const sumBody = document.createElement('div');
+    sumBody.className = 'chat-a';
+    sumBody.style.cssText = 'background:transparent;border:none;padding:0';
+    sumBody.innerHTML = renderAnswer(data.summary || '（未生成 AI 总结，可能是模型不可用）');
+    sumBox.append(sumTag, sumTitle, sumBody);
+    if (data.diff_truncated) {
+      const truncNote = document.createElement('div');
+      truncNote.style.cssText = 'margin-top:8px;font-size:12px;color:var(--yellow)';
+      const pct = Math.round((data.diff_coverage_pct || 0) * 100);
+      const omitted = (data.diff_omitted_files || []).slice(0, 6).join(', ');
+      truncNote.textContent = `⚠ PR Diff 较大，AI 上下文约覆盖 ${pct}%` + (omitted ? `；未覆盖文件：${omitted}` : '');
+      sumBox.appendChild(truncNote);
+    }
+    dash.appendChild(sumBox);
 
     // Raw Markdown collapsible + copy button
     const mdDet = document.createElement('details');
@@ -1396,43 +1762,16 @@ async function analyzePR() {
 
 // ===== Tab 4: Dependency Graph =====
 function graphPalette() {
-  if (currentTheme === 'light') {
-    return {
-      fileColor: { background: '#eff6ff', border: '#2563eb', highlight: { background: '#dbeafe', border: '#1d4ed8' } },
-      funcColor: { background: '#f8fafc', border: '#64748b', highlight: { background: '#e2e8f0', border: '#0969da' } },
-      focusColor: { background: '#dcfce7', border: '#16a34a', highlight: { background: '#bbf7d0', border: '#15803d' } },
-      fileFont: { color: '#1e3a8a', size: 13 },
-      funcFont: { color: '#1f2328' },
-      focusFont: { color: '#14532d' },
-      edgeColor: { color: '#94a3b8', highlight: '#0969da' },
-      edgeDim: { color: '#cbd5e1', opacity: 0.25 },
-      edgeFont: { color: '#0969da', size: 12, background: '#f6f8fa', strokeWidth: 0 },
-    };
-  }
-  if (currentTheme === 'dopamine') {
-    return {
-      fileColor: { background: '#2a2340', border: '#ffd93d', highlight: { background: '#3a3055', border: '#ffd93d' } },
-      funcColor: { background: '#241b3d', border: '#a78bfa', highlight: { background: '#332556', border: '#c4b5fd' } },
-      focusColor: { background: '#0f3b33', border: '#4ade80', highlight: { background: '#155e4f', border: '#4ade80' } },
-      fileFont: { color: '#ffe680', size: 13 },
-      funcFont: { color: '#d9ccff' },
-      focusFont: { color: '#9cf7e0' },
-      edgeColor: { color: '#5b4f80', highlight: '#ff5fa2' },
-      edgeDim: { color: '#2a2440', opacity: 0.15 },
-      edgeFont: { color: '#ffd93d', size: 12, background: '#0c0a16', strokeWidth: 0 },
-    };
-  }
-  // dark (default)
   return {
-    fileColor: { background: '#172536', border: '#38bdf8', highlight: { background: '#1e334a', border: '#7dd3fc' } },
-    funcColor: { background: '#1c222b', border: '#475569', highlight: { background: '#263040', border: '#818cf8' } },
-    focusColor: { background: '#132f22', border: '#3fb950', highlight: { background: '#1a4230', border: '#56d364' } },
-    fileFont: { color: '#bae6fd', size: 13 },
-    funcFont: { color: '#e6edf3' },
-    focusFont: { color: '#a7f3d0' },
-    edgeColor: { color: '#475569', highlight: '#38bdf8' },
-    edgeDim: { color: '#262f3b', opacity: 0.2 },
-    edgeFont: { color: '#7dd3fc', size: 12, background: '#0b0f14', strokeWidth: 0 },
+    fileColor: { background: '#2a2340', border: '#ffd93d', highlight: { background: '#3a3055', border: '#ffd93d' } },
+    funcColor: { background: '#241b3d', border: '#a78bfa', highlight: { background: '#332556', border: '#c4b5fd' } },
+    focusColor: { background: '#0f3b33', border: '#4ade80', highlight: { background: '#155e4f', border: '#4ade80' } },
+    fileFont: { color: '#ffe680', size: 13 },
+    funcFont: { color: '#d9ccff' },
+    focusFont: { color: '#9cf7e0' },
+    edgeColor: { color: '#5b4f80', highlight: '#ff5fa2' },
+    edgeDim: { color: '#2a2440', opacity: 0.1 },
+    edgeFont: { color: '#ffd93d', size: 12, background: '#0c0a16', strokeWidth: 0 },
   };
 }
 
@@ -1502,16 +1841,18 @@ function inspectNode(nodeId) {
 
   const n = nodeById.get(key);
   if (!n) return;
+  const label = n.label || n.name || n.id;
+  const line = n.line || 1;
   const desc = n.desc ? ` — ${n.desc}` : '';
-  setInspector(`函数：${n.id}（${n.file}，入度 ${n.in} / 出度 ${n.out}）${desc}`, [
-    { label: '查看源码', primary: true, onClick: () => openViewer(n.file, 1, 0, activeRepo) },
+  setInspector(`函数：${label}（${n.file}:${line}，入度 ${n.in} / 出度 ${n.out}）${desc}`, [
+    { label: '查看源码', primary: true, onClick: () => openViewer(n.file, line, 0, activeRepo) },
     {
       label: '在问答中提问',
       onClick: () => {
         switchTab('qa');
         const p = singlePane ? 'A' : 'B';
         const inp = paneInput(p);
-        if (inp) { inp.value = `请详细解释 ${n.file} 中 ${n.id} 的实现和上下游调用关系`; autoResizeTextarea(inp); inp.focus(); }
+        if (inp) { inp.value = `请详细解释 ${n.file} 中 ${n.name || label} 的实现和上下游调用关系`; autoResizeTextarea(inp); inp.focus(); }
       },
     },
   ]);
@@ -1654,17 +1995,19 @@ function searchGraphNode() {
   }
   // If in drill mode and function isn't expanded yet, expand it automatically!
   if (graphMode === 'drill') {
-    const fnHit = [...nodeById.keys()].find(id => id.toLowerCase().includes(kw));
+    const fnHit = [...nodeById.values()].find(n =>
+      (n.label || '').toLowerCase().includes(kw) || (n.name || '').toLowerCase().includes(kw) || (n.id || '').toLowerCase().includes(kw)
+    );
     if (fnHit) {
-      expandFunc(fnHit);
+      expandFunc(fnHit.id);
       setTimeout(() => {
-        if (graphNetwork && nodesDS.get('N:' + fnHit)) {
-          graphNetwork.selectNodes(['N:' + fnHit]);
-          graphNetwork.focus('N:' + fnHit, { scale: 1.2, animation: { duration: 400 } });
-          inspectNode('N:' + fnHit);
+        if (graphNetwork && nodesDS.get('N:' + fnHit.id)) {
+          graphNetwork.selectNodes(['N:' + fnHit.id]);
+          graphNetwork.focus('N:' + fnHit.id, { scale: 1.2, animation: { duration: 400 } });
+          inspectNode('N:' + fnHit.id);
         }
       }, 250);
-      showToast(`已展开并定位函数：${fnHit}`);
+      showToast(`已展开并定位函数：${fnHit.label || fnHit.name || fnHit.id}`);
       return;
     }
   }
@@ -1692,10 +2035,16 @@ function buildIndexes() {
 }
 
 function fileLabel(path) { return path.split(/[\\/]/).pop(); }
-function funcDesc(name) { const n = nodeById.get(name); return (n && n.desc) ? n.desc : ''; }
+function nodeLabel(id) {
+  const n = nodeById.get(id);
+  return n ? (n.label || n.name || id) : id;
+}
+function funcDesc(id) { const n = nodeById.get(id); return (n && n.desc) ? n.desc : ''; }
 function callRel(source, target) {
   const d = funcDesc(target);
-  return d ? (`调用 ${target}：${d}`) : (`${source} 调用 ${target}`);
+  const sLab = nodeLabel(source);
+  const tLab = nodeLabel(target);
+  return d ? (`调用 ${tLab}：${d}`) : (`${sLab} 调用 ${tLab}`);
 }
 
 function renderCrumbs() {
@@ -1710,7 +2059,7 @@ function renderCrumbs() {
     }
     const c = document.createElement('span');
     c.className = 'crumb' + (i === drillStack.length - 1 ? ' current' : '');
-    c.textContent = step.kind === 'root' ? '全部文件' : (step.kind === 'file' ? fileLabel(step.file) : step.name);
+    c.textContent = step.kind === 'root' ? '全部文件' : (step.kind === 'file' ? fileLabel(step.file) : nodeLabel(step.name));
     if (step.kind === 'file') c.title = step.file;
     c.onclick = () => { drillStack = drillStack.slice(0, i + 1); renderDrill(); };
     bar.appendChild(c);
@@ -1751,9 +2100,10 @@ function renderDrill() {
   }));
   visibleFuncs.forEach(fn => {
     const n = nodeById.get(fn);
+    const label = nodeLabel(fn);
     const focal = last.kind === 'func' && last.name === fn;
     nodes.push({
-      id: 'N:' + fn, label: fn, title: fn + '\n' + (n ? n.file : ''),
+      id: 'N:' + fn, label: label, title: label + '\n' + (n ? `${n.file}:${n.line || 1}` : ''),
       shape: 'box', color: focal ? pal.focusColor : pal.funcColor,
       font: focal ? pal.focusFont : pal.funcFont,
     });
@@ -1762,7 +2112,7 @@ function renderDrill() {
   const edges = [];
   expandedFiles.forEach(f => (funcsByFile.get(f) || []).forEach(fn => {
     if (!visibleFuncs.has(fn)) return;
-    edges.push({ from: 'F:' + f, to: 'N:' + fn, dashes: true, arrows: '', color: pal.edgeDim, rel: fn + ' 属于 ' + fileLabel(f) });
+    edges.push({ from: 'F:' + f, to: 'N:' + fn, dashes: true, arrows: '', color: pal.edgeDim, rel: nodeLabel(fn) + ' 属于 ' + fileLabel(f) });
   }));
   fileEdgeList.forEach(e => {
     edges.push({
@@ -1790,10 +2140,13 @@ function renderInteractive() {
   document.getElementById('graphHint').textContent =
     (graphCache.truncated ? '⚠ 关系过多已截取部分；' : '') + '滚轮缩放、拖动平移、点击节点看源码或点击边看关系';
   drawNetwork(
-    graphCache.nodes.map(n => ({
-      id: n.id, label: n.id, shape: 'box', color: pal.funcColor, font: pal.funcFont,
-      title: `${n.id}\n${n.file}\n入度 ${n.in} / 出度 ${n.out}`,
-    })),
+    graphCache.nodes.map(n => {
+      const label = n.label || n.name || n.id;
+      return {
+        id: n.id, label: label, shape: 'box', color: pal.funcColor, font: pal.funcFont,
+        title: `${label}\n${n.file}:${n.line || 1}\n入度 ${n.in} / 出度 ${n.out}`,
+      };
+    }),
     graphCache.edges.map(e => ({ from: e.source, to: e.target, label: '', rel: callRel(e.source, e.target) }))
   );
 }
@@ -1812,12 +2165,13 @@ function renderModules() {
 
 function treeNode(name, graph, ancestors) {
   const callees = [...new Set(graph[name] || [])].filter(c => c !== name);
+  const label = nodeLabel(name);
   const box = document.createElement('div');
   box.className = 'tree-node';
   if (!callees.length) {
     const leaf = document.createElement('div');
     leaf.className = 'tree-leaf';
-    leaf.textContent = name;
+    leaf.textContent = label;
     leaf.style.cursor = 'pointer';
     leaf.onclick = () => inspectNode(name);
     box.appendChild(leaf);
@@ -1825,7 +2179,7 @@ function treeNode(name, graph, ancestors) {
   }
   const det = document.createElement('details');
   const sum = document.createElement('summary');
-  sum.textContent = name + '  →  ' + callees.length;
+  sum.textContent = label + '  →  ' + callees.length;
   sum.onclick = () => inspectNode(name);
   det.appendChild(sum);
   if (ancestors.has(name)) {
@@ -1908,7 +2262,7 @@ async function loadGraph() {
   }
 }
 
-// ===== Mascot =====
+// ===== Mascot (Original Behavior Restored) =====
 function mascotState(state) {
   const m = document.getElementById('mascot');
   if (!m) return;
@@ -1920,22 +2274,10 @@ function mascotState(state) {
   }
 }
 
-function toggleMascot(show) {
-  const m = document.getElementById('mascot');
-  const restoreBtn = document.getElementById('mascotRestoreBtn');
-  if (!m) return;
-  m.classList.toggle('hidden', !show);
-  if (restoreBtn) restoreBtn.style.display = show ? 'none' : 'inline-flex';
-  try { localStorage.setItem('cba.mascotHidden', show ? '0' : '1'); } catch (e) {}
-}
-
 function initMascot() {
   const m = document.getElementById('mascot');
   if (!m) return;
   try {
-    if (localStorage.getItem('cba.mascotHidden') === '1') {
-      toggleMascot(false);
-    }
     const saved = JSON.parse(localStorage.getItem('cba.mascotPos') || 'null');
     if (saved && typeof saved.left === 'number') {
       m.style.left = saved.left + 'px';
@@ -1947,7 +2289,6 @@ function initMascot() {
 
   let dragging = false, moved = false, offX = 0, offY = 0;
   m.addEventListener('mousedown', (e) => {
-    if (e.target.closest('.mascot-close')) return;
     dragging = true; moved = false;
     m.classList.add('dragging');
     const rect = m.getBoundingClientRect();
@@ -1959,7 +2300,6 @@ function initMascot() {
     e.preventDefault();
   });
   window.addEventListener('mousemove', (e) => {
-    if (m.classList.contains('hidden')) return;
     if (dragging) {
       moved = true;
       m.style.left = Math.max(0, Math.min(window.innerWidth - m.offsetWidth, e.clientX - offX)) + 'px';
@@ -1969,8 +2309,8 @@ function initMascot() {
     const rect = m.getBoundingClientRect();
     const dx = (e.clientX - (rect.left + rect.width / 2)) / window.innerWidth;
     const dy = (e.clientY - (rect.top + rect.height / 2)) / window.innerHeight;
-    m.style.setProperty('--mx', (dx * 12).toFixed(1) + 'px');
-    m.style.setProperty('--my', (dy * 12).toFixed(1) + 'px');
+    m.style.setProperty('--mx', (dx * 16).toFixed(1) + 'px');
+    m.style.setProperty('--my', (dy * 16).toFixed(1) + 'px');
   });
   window.addEventListener('mouseup', () => {
     if (!dragging) return;
@@ -1986,10 +2326,49 @@ function initMascot() {
   });
 }
 
+// ===== Model selector =====
+async function loadModels() {
+  const sel = document.getElementById('modelSelect');
+  if (!sel) return;
+  let saved = '';
+  try { saved = localStorage.getItem('cba.model') || ''; } catch (e) {}
+  sel.innerHTML = '';
+  const def = document.createElement('option');
+  def.value = '';
+  def.textContent = '默认（服务端 .env）';
+  sel.appendChild(def);
+  try {
+    const data = await apiGet('/models');
+    const ids = Array.isArray(data.models) ? data.models : [];
+    if (data.available === false) {
+      def.textContent = '默认（⚠ 网关不可达，以下为回退列表）';
+      sel.title = '网关拉取模型列表失败：' + (data.error || '未知错误');
+    } else {
+      sel.title = '当前可用网关模型列表';
+    }
+    ids.forEach(id => {
+      const o = document.createElement('option');
+      o.value = id;
+      o.textContent = id;
+      sel.appendChild(o);
+    });
+  } catch (e) {
+    const o = document.createElement('option');
+    o.value = '';
+    o.textContent = '模型列表加载失败';
+    sel.appendChild(o);
+  }
+  sel.onchange = () => {
+    selectedModel = sel.value;
+    try { localStorage.setItem('cba.model', selectedModel); } catch (e) {}
+  };
+  if (saved) sel.value = saved;
+  selectedModel = sel.value;
+}
+
 // ===== Bootstrap =====
 function initWorkspace() {
-  const savedTheme = (() => { try { return localStorage.getItem('cba.theme') || 'dark'; } catch (e) { return 'dark'; } })();
-  setTheme(savedTheme);
+  initMermaid();
 
   PANES.forEach(p => {
     renderEmptyPane(p);
@@ -2021,6 +2400,8 @@ function initWorkspace() {
       closeViewer();
       closeMetrics();
       closeDiagram();
+      closeIndexStatus();
+      closeSearchDebug();
     }
   });
 
@@ -2037,6 +2418,7 @@ function initWorkspace() {
 
   loadConversations();
   loadRepos();
+  loadModels();
   if (location.hash) switchTab(location.hash.slice(1));
   const convParam = new URLSearchParams(location.search).get('conv');
   if (convParam) {

@@ -18,6 +18,7 @@ from embedding.embedder import Embedder
 from agent.router import classify_query, is_overview_query
 from agent.tools.file_reader import read_file_tool
 from code_parser.relationship import build_project_map, find_callers
+from code_parser.repo_cache import source_fingerprint
 from cache.redis_cache import Cache, get_shared_cache, mark_cache_failed
 from web.files import resolve_repo_file
 
@@ -446,6 +447,7 @@ def _fallback_answer(results: list[SearchResult], exc: Exception) -> str:
 
 
 def _repo_revision(repo_path: str) -> str:
+    root = Path(repo_path)
     try:
         out = subprocess.run(
             ["git", "-C", repo_path, "rev-parse", "HEAD"],
@@ -455,20 +457,23 @@ def _repo_revision(repo_path: str) -> str:
             return out.stdout.strip()
     except Exception:
         pass
-    try:
-        return f"mtime:{int(Path(repo_path).stat().st_mtime)}"
-    except OSError:
-        return "unknown"
+    if root.exists():
+        try:
+            return f"fp:{source_fingerprint(root)[:20]}"
+        except OSError:
+            pass
+    return "unknown"
 
 
 def _cache_key(repo_name: str, repo_path: str, query: str, settings: Settings,
-               history: list[dict] | None, recall: list[dict] | None) -> str:
+               history: list[dict] | None, recall: list[dict] | None,
+               model: str | None = None) -> str:
     context = "|".join(
         f"{m.get('role', '')}:{m.get('content') or m.get('text') or ''}"
         for m in list(history or []) + list(recall or [])
     )
     signature = "|".join([
-        _CACHE_SCHEMA, _PROMPT_VERSION, settings.llm_model,
+        _CACHE_SCHEMA, _PROMPT_VERSION, model or settings.llm_model,
         settings.embedding_model, repo_name, _repo_revision(repo_path), context,
     ])
     digest = hashlib.sha1(signature.encode("utf-8")).hexdigest()[:20]
@@ -505,10 +510,26 @@ def _estimate_messages_tokens(messages: list[dict]) -> int:
     return sum(len(str(m.get("content") or "")) for m in messages) // 4
 
 
+def _build_citations(results: list[SearchResult], repo_path: str, commit_sha: str) -> list[dict]:
+    citations: list[dict] = []
+    for r in results:
+        snippet = _read_snippet(repo_path, r.file_path, r.start_line, r.end_line, max_lines=6)
+        citations.append({
+            "name": r.name,
+            "file_path": r.file_path,
+            "start_line": r.start_line,
+            "end_line": r.end_line,
+            "score": round(float(r.score), 4),
+            "commit_sha": commit_sha,
+            "snippet": snippet[:400],
+        })
+    return citations
+
+
 def _prepare_query(query: str, repo_path: str, vector_store: VectorStore,
                    ast_index: ASTIndex, embedder: Embedder, settings: Settings,
                    history: list[dict] | None, recall: list[dict] | None,
-                   trace: dict) -> tuple[list[SearchResult], list[dict]]:
+                   trace: dict, model: str | None = None) -> tuple[list[SearchResult], list[dict]]:
     repo_name = repo_path.rstrip("/\\").split("/")[-1].split("\\")[-1]
     retrieval_query = _expand_followup_query(query, history)
     route = classify_query(query)
@@ -518,6 +539,8 @@ def _prepare_query(query: str, repo_path: str, vector_store: VectorStore,
     project_map = build_project_map(ast_index.nodes)
     context = _build_context(results, repo_path, project_map, ast_index=ast_index)
     messages = _build_messages(query, context, overview, history, recall)
+    commit_sha = _repo_revision(repo_path)
+    citations = _build_citations(results, repo_path, commit_sha)
     logger.info(
         "QA repo=%s route=%s hits=%s context_chars=%d",
         repo_name,
@@ -528,13 +551,15 @@ def _prepare_query(query: str, repo_path: str, vector_store: VectorStore,
     trace.update({
         "route": route,
         "overview": overview,
+        "commit_sha": commit_sha,
+        "citations": citations,
         "retrieved": [
             {"name": r.name, "file_path": r.file_path, "file": r.file_path, "score": round(r.score, 3)}
             for r in results
         ],
         "context_chars": len(context),
         "context_tokens_est": _estimate_messages_tokens(messages),
-        "llm_model": settings.llm_model,
+        "llm_model": model or settings.llm_model,
         "cached": False,
     })
     return results, messages
@@ -557,11 +582,13 @@ def process_query(query: str, repo_path: str, vector_store: VectorStore,
                   ast_index: ASTIndex, embedder: Embedder, settings: Settings,
                   history: list[dict] | None = None,
                   recall: list[dict] | None = None,
-                  trace: dict | None = None) -> str:
+                  trace: dict | None = None,
+                  model: str | None = None) -> str:
     trace = trace if trace is not None else {}
+    effective_model = model or settings.llm_model
     repo_name = repo_path.rstrip("/\\").split("/")[-1].split("\\")[-1]
     cache = _open_cache(settings)
-    cache_key = _cache_key(repo_name, repo_path, query, settings, history, recall) if cache else ""
+    cache_key = _cache_key(repo_name, repo_path, query, settings, history, recall, effective_model) if cache else ""
     cached = _cache_get(cache, cache_key)
     if cached:
         trace.update({"cached": True, "llm_ok": True, "answer_len": len(cached)})
@@ -569,7 +596,7 @@ def process_query(query: str, repo_path: str, vector_store: VectorStore,
 
     client = OpenAI(api_key=settings.llm_api_key, base_url=settings.llm_base_url)
     results, messages = _prepare_query(
-        query, repo_path, vector_store, ast_index, embedder, settings, history, recall, trace
+        query, repo_path, vector_store, ast_index, embedder, settings, history, recall, trace, effective_model
     )
 
     started = time.perf_counter()
@@ -578,7 +605,7 @@ def process_query(query: str, repo_path: str, vector_store: VectorStore,
     completion_tokens = 0
     try:
         answer, prompt_tokens, completion_tokens, _tool_calls = _run_react_chat(
-            client, settings.llm_model, messages,
+            client, effective_model, messages,
             repo_path, vector_store, ast_index, embedder,
             timeout=settings.llm_timeout, retries=settings.llm_retries,
         )
@@ -599,62 +626,227 @@ def process_query(query: str, repo_path: str, vector_store: VectorStore,
     return answer
 
 
-def process_query_stream(query: str, repo_path: str, vector_store: VectorStore,
-                         ast_index: ASTIndex, embedder: Embedder, settings: Settings,
-                         history: list[dict] | None = None,
-                         recall: list[dict] | None = None,
-                         trace: dict | None = None) -> Iterator[str]:
-    """Stream answer chunks for SSE endpoints; populates trace in-place."""
+def _format_tool_status(name: str, raw_args: str) -> str:
+    try:
+        args = json.loads(raw_args or "{}")
+    except ValueError:
+        args = {}
+    if name == "read_file":
+        return f"正在读取 {args.get('file_path') or '源码文件'}..."
+    if name == "search_code":
+        return f"正在补充检索：{args.get('query') or '相关代码'}..."
+    if name == "find_callers":
+        return f"正在查找 {args.get('symbol') or '函数'} 的调用方..."
+    return f"正在调用工具 {name}..."
+
+
+def _create_stream_completion(client: OpenAI, model: str, messages: list[dict],
+                              timeout: float, tools: list[dict] | None):
+    kwargs = {
+        "model": model,
+        "messages": messages,
+        "temperature": 0.3,
+        "timeout": timeout,
+        "stream": True,
+    }
+    if tools:
+        kwargs["tools"] = tools
+        kwargs["tool_choice"] = "auto"
+    try:
+        return client.chat.completions.create(**kwargs)
+    except BadRequestError:
+        if tools:
+            kwargs.pop("tools", None)
+            kwargs.pop("tool_choice", None)
+            return client.chat.completions.create(**kwargs)
+        raise
+    except Exception as exc:
+        if getattr(exc, "status_code", None) == 400 and tools:
+            kwargs.pop("tools", None)
+            kwargs.pop("tool_choice", None)
+            return client.chat.completions.create(**kwargs)
+        raise
+
+
+def _close_stream_quietly(stream) -> None:
+    close_fn = getattr(stream, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:
+            pass
+
+
+def stream_query_events(query: str, repo_path: str, vector_store: VectorStore,
+                        ast_index: ASTIndex, embedder: Embedder, settings: Settings,
+                        history: list[dict] | None = None,
+                        recall: list[dict] | None = None,
+                        trace: dict | None = None,
+                        model: str | None = None,
+                        enable_tools: bool = True,
+                        cancel_event=None) -> Iterator[dict]:
+    """Stream structured events ({type: status|chunk, ...}) with ReAct tools and cooperative cancellation."""
     trace = trace if trace is not None else {}
+    effective_model = model or settings.llm_model
     repo_name = repo_path.rstrip("/\\").split("/")[-1].split("\\")[-1]
     cache = _open_cache(settings)
-    cache_key = _cache_key(repo_name, repo_path, query, settings, history, recall) if cache else ""
+    cache_key = _cache_key(repo_name, repo_path, query, settings, history, recall, effective_model) if cache else ""
     cached = _cache_get(cache, cache_key)
     if cached:
-        trace.update({"cached": True, "llm_ok": True, "answer_len": len(cached)})
-        yield cached
+        trace.update({"cached": True, "llm_ok": True, "status": "completed", "answer_len": len(cached)})
+        yield {"type": "chunk", "content": cached}
         return
 
     client = OpenAI(api_key=settings.llm_api_key, base_url=settings.llm_base_url)
     results, messages = _prepare_query(
-        query, repo_path, vector_store, ast_index, embedder, settings, history, recall, trace
+        query, repo_path, vector_store, ast_index, embedder, settings, history, recall, trace, effective_model
     )
 
     started = time.perf_counter()
     chunks: list[str] = []
     degraded = False
+    status = "completed"
+    tool_count = 0
+    working = list(messages)
+    tools = _AGENT_TOOLS if enable_tools else None
+
+    def _is_cancelled() -> bool:
+        return bool(cancel_event is not None and cancel_event.is_set())
+
     try:
-        stream = client.chat.completions.create(
-            model=settings.llm_model,
-            messages=messages,
-            temperature=0.3,
-            timeout=settings.llm_timeout,
-            stream=True,
-        )
-        for event in stream:
-            choices = getattr(event, "choices", None) or []
-            if not choices:
-                continue
-            delta = getattr(choices[0], "delta", None)
-            piece = getattr(delta, "content", None) if delta is not None else None
-            if piece:
-                chunks.append(piece)
-                yield piece
-        trace["llm_ok"] = True
+        for round_idx in range(_MAX_TOOL_ROUNDS):
+            if _is_cancelled():
+                status = "cancelled"
+                degraded = True
+                break
+            use_tools = tools if round_idx < _MAX_TOOL_ROUNDS - 1 else None
+            stream = _create_stream_completion(
+                client, effective_model, working, timeout=settings.llm_timeout, tools=use_tools
+            )
+            round_text: list[str] = []
+            tc_acc: dict[int, dict] = {}
+
+            try:
+                for event in stream:
+                    if _is_cancelled():
+                        status = "cancelled"
+                        degraded = True
+                        _close_stream_quietly(stream)
+                        break
+                    choices = getattr(event, "choices", None) or []
+                    if not choices:
+                        continue
+                    delta = getattr(choices[0], "delta", None)
+                    if delta is None:
+                        continue
+                    piece = getattr(delta, "content", None)
+                    if piece:
+                        round_text.append(piece)
+                        chunks.append(piece)
+                        yield {"type": "chunk", "content": piece}
+
+                    delta_tcs = getattr(delta, "tool_calls", None) or []
+                    for dtc in delta_tcs:
+                        idx = getattr(dtc, "index", 0)
+                        idx = 0 if idx is None else int(idx)
+                        entry = tc_acc.setdefault(idx, {
+                            "id": "",
+                            "type": "function",
+                            "function": {"name": "", "arguments": ""},
+                        })
+                        if getattr(dtc, "id", None):
+                            entry["id"] = dtc.id
+                        fn = getattr(dtc, "function", None)
+                        if fn is not None:
+                            if getattr(fn, "name", None):
+                                entry["function"]["name"] += fn.name
+                            if getattr(fn, "arguments", None):
+                                entry["function"]["arguments"] += fn.arguments
+            finally:
+                if status == "cancelled":
+                    _close_stream_quietly(stream)
+
+            if status == "cancelled":
+                break
+
+            ordered_tcs = [
+                tc_acc[i] for i in sorted(tc_acc)
+                if tc_acc[i]["function"]["name"]
+            ]
+            if not ordered_tcs or not use_tools:
+                break
+
+            for pos, tc in enumerate(ordered_tcs):
+                if not tc["id"]:
+                    tc["id"] = f"call_{round_idx}_{pos}"
+
+            working.append({
+                "role": "assistant",
+                "content": "".join(round_text),
+                "tool_calls": ordered_tcs,
+            })
+            for tc in ordered_tcs[:4]:
+                if _is_cancelled():
+                    status = "cancelled"
+                    degraded = True
+                    break
+                tool_count += 1
+                fn_name = tc["function"]["name"]
+                fn_args = tc["function"]["arguments"]
+                yield {"type": "status", "message": _format_tool_status(fn_name, fn_args)}
+                output = _execute_tool(
+                    fn_name, fn_args, repo_path, vector_store, ast_index, embedder,
+                )
+                working.append({
+                    "role": "tool",
+                    "tool_call_id": tc["id"],
+                    "content": output,
+                })
+            if status == "cancelled":
+                break
+
+        if status == "cancelled":
+            trace["llm_ok"] = False
+            trace["llm_error"] = "CancelledByClient"
+            trace["tool_calls"] = tool_count
+        else:
+            trace["llm_ok"] = True
+            trace["tool_calls"] = tool_count
+            status = "completed"
     except Exception as exc:
         degraded = True
         trace["llm_ok"] = False
         trace["llm_error"] = f"{type(exc).__name__}: {exc}"[:200]
         trace["fallback"] = True
-        logger.error("LLM stream failed, degrading to retrieval list: %s", exc)
-        if not chunks:
+        trace["tool_calls"] = tool_count
+        logger.error("LLM stream failed, degrading/marking status: %s", exc)
+        if chunks:
+            status = "partial"
+        else:
+            status = "failed"
             fb = _fallback_answer(results, exc)
             chunks.append(fb)
-            yield fb
+            yield {"type": "chunk", "content": fb}
     finally:
+        trace["status"] = status
         trace["llm_latency_ms"] = int((time.perf_counter() - started) * 1000)
 
     answer = "".join(chunks)
     _record_cost(trace, settings, answer)
-    if not degraded and answer:
+    if not degraded and status == "completed" and answer:
         _cache_set(cache, cache_key, answer)
+
+
+def process_query_stream(query: str, repo_path: str, vector_store: VectorStore,
+                         ast_index: ASTIndex, embedder: Embedder, settings: Settings,
+                         history: list[dict] | None = None,
+                         recall: list[dict] | None = None,
+                         trace: dict | None = None,
+                         model: str | None = None) -> Iterator[str]:
+    """Stream answer text chunks for SSE endpoints; populates trace in-place."""
+    for event in stream_query_events(
+        query, repo_path, vector_store, ast_index, embedder, settings,
+        history=history, recall=recall, trace=trace, model=model,
+    ):
+        if event.get("type") == "chunk" and event.get("content"):
+            yield event["content"]

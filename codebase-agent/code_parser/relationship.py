@@ -86,13 +86,17 @@ def build_project_map(nodes: list[CodeNode], max_files: int = 60) -> str:
 
 
 def build_call_graph(nodes: list[CodeNode]) -> dict[str, list[str]]:
-    defined = {n.name for n in nodes}
+    """Build a call graph keyed by unique node_id to avoid merging same-named functions across files."""
+    by_name: dict[str, list[CodeNode]] = defaultdict(list)
+    for n in nodes:
+        by_name[n.name].append(n)
     graph: dict[str, list[str]] = {}
     for node in nodes:
-        callees = graph.setdefault(node.name, [])
+        callees = graph.setdefault(node.node_id, [])
         for call in node.calls:
-            if call in defined and call not in callees:
-                callees.append(call)
+            for target in resolve_call_targets(node, call, by_name, strict=True):
+                if target.node_id != node.node_id and target.node_id not in callees:
+                    callees.append(target.node_id)
     return graph
 
 
@@ -100,11 +104,13 @@ def find_callers(nodes: list[CodeNode], target_name: str) -> list[str]:
     return [n.name for n in nodes if target_name in n.calls]
 
 
-def _file_of(nodes: list[CodeNode]) -> dict[str, str]:
-    mapping: dict[str, str] = {}
-    for node in nodes:
-        mapping.setdefault(node.name, node.file_path)
-    return mapping
+def _display_label(node: CodeNode, name_counts: Counter) -> str:
+    parent = getattr(node, "parent_class", "") or ""
+    base = f"{parent}.{node.name}" if parent else node.name
+    if name_counts[node.name] > 1 and node.file_path:
+        short_file = Path(node.file_path.replace("\\", "/")).name
+        return f"{base} ({short_file})"
+    return base
 
 
 def file_level_edges(nodes: list[CodeNode]) -> list[dict]:
@@ -131,42 +137,49 @@ def _short_desc(node: CodeNode) -> str:
 
 def graph_data(nodes: list[CodeNode], max_nodes: int = 400, max_edges: int = 800) -> dict:
     graph = build_call_graph(nodes)
-    files = _file_of(nodes)
-    node_by_name: dict[str, CodeNode] = {}
-    for node in nodes:
-        node_by_name.setdefault(node.name, node)
+    node_by_id: dict[str, CodeNode] = {n.node_id: n for n in nodes}
+    name_counts = Counter(n.name for n in nodes)
+
     in_deg: Counter = Counter()
     out_deg: Counter = Counter()
     edges: list[tuple[str, str]] = []
-    for caller, callees in graph.items():
-        for callee in callees:
-            if caller == callee:
+    for caller_id, callee_ids in graph.items():
+        for callee_id in callee_ids:
+            if caller_id == callee_id:
                 continue
-            edges.append((caller, callee))
-            in_deg[callee] += 1
-            out_deg[caller] += 1
+            edges.append((caller_id, callee_id))
+            in_deg[callee_id] += 1
+            out_deg[caller_id] += 1
 
     truncated = len(edges) > max_edges
     edges = edges[:max_edges]
-    used = set()
+    used: set[str] = set()
     for source, target in edges:
         used.add(source)
         used.add(target)
-    node_ids = sorted(used, key=lambda name: (-(in_deg[name] + out_deg[name]), name))
+    node_ids = sorted(used, key=lambda nid: (-(in_deg[nid] + out_deg[nid]), nid))
     if len(node_ids) > max_nodes:
         node_ids = node_ids[:max_nodes]
         truncated = True
     allowed = set(node_ids)
     edges = [(s, t) for s, t in edges if s in allowed and t in allowed]
-    def describe(name: str) -> str:
-        node = node_by_name.get(name)
-        return _short_desc(node) if node else ""
+
+    out_nodes = []
+    for nid in node_ids:
+        node = node_by_id.get(nid)
+        out_nodes.append({
+            "id": nid,
+            "name": node.name if node else nid,
+            "label": _display_label(node, name_counts) if node else nid,
+            "file": node.file_path if node else "",
+            "line": node.start_line if node else 1,
+            "desc": _short_desc(node) if node else "",
+            "in": in_deg[nid],
+            "out": out_deg[nid],
+        })
 
     return {
-        "nodes": [
-            {"id": n, "file": files.get(n, ""), "desc": describe(n), "in": in_deg[n], "out": out_deg[n]}
-            for n in node_ids
-        ],
+        "nodes": out_nodes,
         "edges": [{"source": s, "target": t} for s, t in edges],
         "truncated": truncated,
     }

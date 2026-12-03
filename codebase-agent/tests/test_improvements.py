@@ -348,11 +348,12 @@ def test_web_async_analyze_and_stream_query(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(web_main, "_load_indexes", lambda name: (None, ASTIndex([])))
 
     def _fake_stream(*args, **kwargs):
-        kwargs["trace"].update({"route": "semantic", "llm_ok": True, "retrieved": []})
-        yield "Hello "
-        yield "world"
+        kwargs["trace"].update({"route": "semantic", "llm_ok": True, "status": "completed", "retrieved": []})
+        yield {"type": "status", "message": "正在读取 app.py..."}
+        yield {"type": "chunk", "content": "Hello "}
+        yield {"type": "chunk", "content": "world"}
 
-    monkeypatch.setattr(web_main, "process_query_stream", _fake_stream)
+    monkeypatch.setattr(web_main, "stream_query_events", _fake_stream)
     sresp = client.post("/repos/demo/query/stream", json={"question": "hi"})
     assert sresp.status_code == 200
     assert "text/event-stream" in sresp.headers["content-type"]
@@ -361,9 +362,11 @@ def test_web_async_analyze_and_stream_query(monkeypatch, tmp_path: Path):
         for line in sresp.text.splitlines()
         if line.startswith("data: ")
     ]
+    assert any(e["type"] == "status" for e in events)
     chunks = "".join(e["content"] for e in events if e["type"] == "chunk")
     done_ev = next(e for e in events if e["type"] == "done")
     assert chunks == "Hello world"
+    assert done_ev["status"] == "completed"
     assert done_ev["trace_id"] is not None
 
     # Repo refresh endpoint reads origin and enqueues async refresh task

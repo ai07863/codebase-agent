@@ -46,11 +46,11 @@ def test_no_raw_error_or_repo_name_innerhtml_interpolation():
     assert "trace_id: traceId || null" in js
 
 
-def test_ui_supports_themes_abort_and_pr_dashboard():
+def test_ui_supports_cyber_theme_abort_and_pr_dashboard():
     css = APP_CSS.read_text(encoding="utf-8")
     js = APP_JS.read_text(encoding="utf-8")
-    for theme in ('[data-theme="dark"]', '[data-theme="light"]', '[data-theme="dopamine"]'):
-        assert theme in css
+    assert '[data-theme="dopamine"]' in css
+    assert "#ff5fa2" in css
     assert "AbortController" in js
     assert "/refresh" in js
     assert "pr-dashboard" in js

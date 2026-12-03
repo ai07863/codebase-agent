@@ -25,6 +25,7 @@ class Settings:
     rate_limit_per_min: int = field(default_factory=lambda: int(os.getenv("RATE_LIMIT_PER_MIN", "60")))
     cors_origins: str = field(default_factory=lambda: os.getenv("CORS_ORIGINS", ""))
     allowed_git_hosts: str = field(default_factory=lambda: os.getenv("ALLOWED_GIT_HOSTS", ""))
+    allow_local_repos: bool = field(default_factory=lambda: os.getenv("ALLOW_LOCAL_REPOS", "0").lower() in ("1", "true", "yes"))
     trust_proxy_headers: bool = field(default_factory=lambda: os.getenv("TRUST_PROXY_HEADERS", "0").lower() in ("1", "true", "yes"))
     debug: bool = field(default_factory=lambda: os.getenv("DEBUG", "0").lower() in ("1", "true", "yes"))
 

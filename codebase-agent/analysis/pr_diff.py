@@ -36,6 +36,8 @@ class PRInfo:
     description: str
     base_branch: str
     head_branch: str
+    base_sha: str = ""
+    head_sha: str = ""
 
 
 @dataclass
@@ -75,6 +77,8 @@ def fetch_pr_diff(url: str, token: str | None = None) -> PRDiff:
         pr_info.description = meta.get("body", "")
         pr_info.base_branch = meta.get("base", {}).get("ref", "")
         pr_info.head_branch = meta.get("head", {}).get("ref", "")
+        pr_info.base_sha = meta.get("base", {}).get("sha", "")
+        pr_info.head_sha = meta.get("head", {}).get("sha", "")
 
         diff_resp = client.get(diff_url, headers=headers)
         diff_resp.raise_for_status()

@@ -35,9 +35,12 @@ def _nodes(raw_nodes: list[dict]) -> list[CodeNode]:
 
 def evaluate(raw_nodes: list[dict], cases: list[dict], k: int = 3) -> dict:
     nodes = _nodes(raw_nodes)
+    node_map = {n.node_id: n for n in nodes}
     ast_index = ASTIndex(nodes)
     vec = _NullVectorStore()
     hits = 0
+    valid_citations = 0
+    total_citations = 0
     details = []
     for case in cases:
         question = case["question"]
@@ -54,6 +57,11 @@ def evaluate(raw_nodes: list[dict], cases: list[dict], k: int = 3) -> dict:
             ranked = hybrid_search(question, vec, ast_index, None, k=k)
         hit = any(path_matches(expected, result.file_path) for result in ranked)
         hits += 1 if hit else 0
+        for result in ranked:
+            total_citations += 1
+            src = node_map.get(result.node_id)
+            if src and src.file_path == result.file_path and 1 <= result.start_line <= result.end_line:
+                valid_citations += 1
         details.append({
             "question": question,
             "expected": expected,
@@ -67,6 +75,7 @@ def evaluate(raw_nodes: list[dict], cases: list[dict], k: int = 3) -> dict:
         "total": total,
         "hits": hits,
         "top_k_hit_rate": hits / total if total else 0.0,
+        "citation_validity_rate": valid_citations / total_citations if total_citations else 1.0,
         "details": details,
     }
 

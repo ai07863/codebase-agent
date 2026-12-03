@@ -1,7 +1,10 @@
 @echo off
 cd /d "%~dp0"
-set HF_HUB_OFFLINE=1
-set TRANSFORMERS_OFFLINE=1
+rem Only enable HuggingFace offline mode when a local model cache already exists
+if exist "%USERPROFILE%\.cache\huggingface\hub\models--*" (
+  set HF_HUB_OFFLINE=1
+  set TRANSFORMERS_OFFLINE=1
+)
 
 set "PY="
 if exist ".venv\Scripts\python.exe" set "PY=.venv\Scripts\python.exe"

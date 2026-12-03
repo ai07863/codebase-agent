@@ -76,9 +76,7 @@ class VectorStore:
         self._repo_name = repo_name
 
     def add(self, nodes: list[CodeNode], embedder: Embedder):
-        """Chunk long nodes; incrementally embed only new/changed chunks."""
-        if not nodes:
-            return
+        """Chunk long nodes; incrementally embed only new/changed chunks and prune stale IDs."""
         model_name = getattr(embedder, "model_name", "")
         entries = []  # (chunk_id, node, chunk_text)
         for node in nodes:

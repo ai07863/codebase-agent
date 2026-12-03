@@ -1,11 +1,11 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN" data-theme="dopamine">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>CodeBase Agent — 代码库智能分析工作台</title>
 <link rel="stylesheet" href="/ui/vendor/vis-network.min.css">
-<link rel="stylesheet" href="/ui/app.css">
+<link rel="stylesheet" href="/ui/app.css?v=4">
 <script src="/ui/vendor/dompurify.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
@@ -36,14 +36,7 @@
       </select>
     </div>
 
-    <div class="theme-switch" role="group" aria-label="主题切换">
-      <button class="theme-btn active" data-theme-btn="dark" onclick="setTheme('dark')" title="专业暗夜">暗夜</button>
-      <button class="theme-btn" data-theme-btn="light" onclick="setTheme('light')" title="浅色护眼">浅色</button>
-      <button class="theme-btn" data-theme-btn="dopamine" onclick="setTheme('dopamine')" title="多巴胺配色">多巴胺</button>
-    </div>
-
     <button class="btn-ghost btn-sm" onclick="openMetrics()">📊 指标</button>
-    <button class="btn-ghost btn-sm" id="mascotRestoreBtn" style="display:none" onclick="toggleMascot(true)" title="显示吉祥物">🐾</button>
   </div>
 </header>
 
@@ -54,13 +47,24 @@
       <div class="card">
         <div class="card-head">
           <h2>分析新仓库</h2>
-          <span class="badge">Python / Go / JS / TS</span>
+          <span class="badge">Py / Go / JS / TS / Java / Rust / C++</span>
         </div>
         <div class="form-stack">
           <input type="text" id="repoUrl" placeholder="https://github.com/psf/requests" value="https://github.com/psf/requests">
           <div class="form-row">
             <input type="text" id="repoBranch" placeholder="分支名（可选，默认主分支）">
           </div>
+          <details class="pr-advanced">
+            <summary>高级范围与本地目录（Monorepo 子目录 / 排除规则 / 语言 / 本地路径）</summary>
+            <div class="form-stack" style="margin-top:8px">
+              <div class="form-row">
+                <input type="text" id="repoSubdir" placeholder="Monorepo 子目录（可选，如 packages/api）">
+                <input type="text" id="repoLanguages" placeholder="限定语言（逗号分隔，如 python,typescript）">
+              </div>
+              <input type="text" id="repoExclude" placeholder="排除路径模式（逗号分隔，如 tests/*,docs/*）">
+              <input type="text" id="repoLocalPath" placeholder="本地仓库目录路径（可选，需服务端开启 ALLOW_LOCAL_REPOS=1）">
+            </div>
+          </details>
           <div class="form-row" style="align-items:center">
             <label class="check-label">
               <input type="checkbox" id="repoRefresh"> 若本地已存在则拉取最新代码
@@ -104,6 +108,11 @@
           <div class="qa-toolbar-group">
             <button class="btn-ghost btn-sm" id="sidebarToggle" onclick="toggleSidebar()">隐藏边栏</button>
             <button class="btn-ghost btn-sm" id="layoutToggle" onclick="togglePaneLayout()">单栏专注</button>
+            <button class="btn-ghost btn-sm" onclick="openSearchDebug()">🔍 搜索调试</button>
+          </div>
+          <div class="qa-toolbar-group">
+            <label for="modelSelect" class="model-label">模型</label>
+            <select id="modelSelect" title="选择本地网关模型，留空则使用服务端默认"></select>
           </div>
           <div class="qa-toolbar-group">
             <span class="badge" id="qaActiveRepoBadge">未选择仓库</span>
@@ -248,14 +257,49 @@
   </div>
 </div>
 
-<!-- ===== 吉祥物 ===== -->
-<div id="mascot" class="mascot" title="拖动我到别处">
-  <button class="mascot-close" onclick="event.stopPropagation(); toggleMascot(false)" title="收起吉祥物">×</button>
-  <img src="/ui/mascot.png" alt="">
+<!-- ===== 索引状态诊断弹窗 ===== -->
+<div id="indexStatusModal" class="viewer-overlay" onclick="if(event.target===this) closeIndexStatus()">
+  <div class="viewer-panel">
+    <div class="viewer-head">
+      <span id="indexStatusTitle" class="viewer-title">📦 仓库索引状态与诊断</span>
+      <div class="viewer-tools">
+        <button class="btn-xs" id="indexRebuildBtn" onclick="rebuildRepoFromStatus()">重建索引</button>
+        <button class="btn-danger btn-xs" onclick="closeIndexStatus()">关闭</button>
+      </div>
+    </div>
+    <div class="metrics-body" id="indexStatusBody"></div>
+  </div>
 </div>
+
+<!-- ===== 检索调试台弹窗 ===== -->
+<div id="searchDebugModal" class="viewer-overlay" onclick="if(event.target===this) closeSearchDebug()">
+  <div class="viewer-panel">
+    <div class="viewer-head">
+      <span id="searchDebugTitle" class="viewer-title">🔍 混合检索调试台（AST / 向量 / BM25 / RRF）</span>
+      <div class="viewer-tools">
+        <button class="btn-danger btn-xs" onclick="closeSearchDebug()">关闭</button>
+      </div>
+    </div>
+    <div class="metrics-body">
+      <div class="debug-toolbar">
+        <input type="text" id="searchDebugInput" placeholder="输入函数名、文件路径或语义问题..." onkeydown="if(event.key==='Enter') runSearchDebug()">
+        <select id="searchDebugK" title="每路返回条数" style="width:92px;flex:0 0 auto">
+          <option value="5" selected>Top 5</option>
+          <option value="10">Top 10</option>
+          <option value="15">Top 15</option>
+        </select>
+        <button id="searchDebugBtn" onclick="runSearchDebug()" style="flex:0 0 auto">执行检索</button>
+      </div>
+      <div id="searchDebugBody"><div class="conv-empty">输入查询词后点击「执行检索」，可分别查看 AST 符号、向量语义、BM25 词法及最终 RRF 融合排序。</div></div>
+    </div>
+  </div>
+</div>
+
+<!-- ===== 吉祥物 ===== -->
+<div id="mascot" class="mascot" title="拖动我到别处；点我互动"><img src="/ui/mascot.png" alt=""></div>
 
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-<script src="/ui/app.js"></script>
+<script src="/ui/app.js?v=4"></script>
 </body>
 </html>

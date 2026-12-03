@@ -26,9 +26,21 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0.0"]
+langs = [
+    "tree-sitter-javascript>=0.23.0",
+    "tree-sitter-typescript>=0.23.0",
+    "tree-sitter-java>=0.23.0",
+    "tree-sitter-rust>=0.23.0",
+    "tree-sitter-c>=0.23.0",
+    "tree-sitter-cpp>=0.23.0",
+]
 
 [project.scripts]
 codebase-agent = "cli.main:cli"
 
 [tool.setuptools.packages.find]
-include = ["codebase_agent", "codebase_agent.*", "config", "config.*", "cli", "cli.*", "code_parser", "code_parser.*", "embedding", "embedding.*", "retrieval", "retrieval.*", "cache", "cache.*", "agent", "agent.*", "web", "web.*", "analysis", "analysis.*", "tests", "tests.*"]
+include = ["codebase_agent", "codebase_agent.*", "config", "config.*", "cli", "cli.*", "code_parser", "code_parser.*", "embedding", "embedding.*", "retrieval", "retrieval.*", "cache", "cache.*", "agent", "agent.*", "web", "web.*", "analysis", "analysis.*", "evaluation", "evaluation.*", "scripts", "scripts.*", "tests", "tests.*"]
+
+[tool.setuptools.package-data]
+web = ["static/*", "static/vendor/*"]
+evaluation = ["data/*.json"]

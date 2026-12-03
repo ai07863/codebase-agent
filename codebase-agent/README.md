@@ -7,6 +7,9 @@
 ### Web 界面（推荐）
 
 ```bash
+# 安装依赖（首次使用必做）
+pip install -e .
+
 # 配置
 cp .env.example .env
 # 编辑 .env：填入 LLM_API_KEY（+ LLM_MODEL / LLM_BASE_URL）

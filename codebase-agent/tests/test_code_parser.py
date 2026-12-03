@@ -46,15 +46,16 @@ def test_iter_source_files_respects_max_size():
         assert found == {"small.py"}
 
 
-def test_build_call_graph_merges_duplicate_names():
+def test_build_call_graph_separates_duplicate_names_by_node_id():
     nodes = [
-        _node("a1", "__init__", calls=["setup"]),
-        _node("b1", "__init__", calls=["teardown"], file_path="y.py"),
-        _node("s", "setup"),
-        _node("t", "teardown"),
+        _node("a.py:run:1", "run", calls=["left"], file_path="a.py"),
+        _node("b.py:run:1", "run", calls=["right"], file_path="b.py"),
+        _node("a.py:left:5", "left", file_path="a.py"),
+        _node("b.py:right:5", "right", file_path="b.py"),
     ]
     graph = build_call_graph(nodes)
-    assert set(graph["__init__"]) == {"setup", "teardown"}
+    assert graph["a.py:run:1"] == ["a.py:left:5"]
+    assert graph["b.py:run:1"] == ["b.py:right:5"]
 
 
 def test_graph_to_mermaid_skips_self_loops_and_caps_edges():
@@ -78,26 +79,27 @@ def test_file_level_edges_aggregate_calls_between_files():
 
 def test_graph_data_returns_nodes_and_edges():
     nodes = [
-        _node("a", "f", calls=["g"], file_path="a.py"),
-        _node("b", "g", calls=[], file_path="b.py"),
+        _node("a.py:f:1", "f", calls=["g"], file_path="a.py"),
+        _node("b.py:g:1", "g", calls=[], file_path="b.py"),
     ]
     data = graph_data(nodes)
-    assert {n["id"] for n in data["nodes"]} == {"f", "g"}
-    assert {"source": "f", "target": "g"} in data["edges"]
+    assert {n["id"] for n in data["nodes"]} == {"a.py:f:1", "b.py:g:1"}
+    assert {n["name"] for n in data["nodes"]} == {"f", "g"}
+    assert {"source": "a.py:f:1", "target": "b.py:g:1"} in data["edges"]
     assert data["truncated"] is False
 
 
 def test_graph_data_includes_function_description():
     nodes = [
-        CodeNode(node_id="a", type="function", name="f", file_path="a.py",
+        CodeNode(node_id="a.py:f:1", type="function", name="f", file_path="a.py",
                  start_line=1, end_line=2, signature="def f():", docstring="", calls=["g"]),
-        CodeNode(node_id="b", type="function", name="g", file_path="b.py",
+        CodeNode(node_id="b.py:g:1", type="function", name="g", file_path="b.py",
                  start_line=1, end_line=2, signature="def g():", docstring="获取订单状态。\n更多说明", calls=[]),
     ]
     data = graph_data(nodes)
     by_id = {n["id"]: n for n in data["nodes"]}
-    assert by_id["g"]["desc"] == "获取订单状态。"
-    assert by_id["f"]["desc"] == "def f():"
+    assert by_id["b.py:g:1"]["desc"] == "获取订单状态。"
+    assert by_id["a.py:f:1"]["desc"] == "def f():"
 
 
 def test_build_project_map_lists_files_with_counts():
