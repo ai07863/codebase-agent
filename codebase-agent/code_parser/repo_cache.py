@@ -1,6 +1,8 @@
 import hashlib
 import json
+import os
 import subprocess
+import uuid
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,7 +17,21 @@ from code_parser.ast_parser import (
 )
 
 
-_CACHE_VERSION = 4
+_CACHE_VERSION = 5
+
+
+def _atomic_write_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def _norm_scope(subdir: str = "", exclude_patterns: list[str] | None = None,
@@ -85,14 +101,23 @@ def _scope_file(root: Path, cache_dir: str | Path) -> Path:
     return Path(cache_dir) / f"scope-{key}.json"
 
 
+def _published_file(root: Path, cache_dir: str | Path) -> Path:
+    key = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:16]
+    return Path(cache_dir) / f"published-{key}.json"
+
+
+def _build_state_file(root: Path, cache_dir: str | Path) -> Path:
+    key = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:16]
+    return Path(cache_dir) / f"build-state-{key}.json"
+
+
 def save_repo_scope(root: str | Path, cache_dir: str | Path,
                     subdir: str = "", exclude_patterns: list[str] | None = None,
                     languages: list[str] | None = None) -> dict:
     scope = _norm_scope(subdir, exclude_patterns, languages)
     path = _scope_file(Path(root), cache_dir)
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(scope, ensure_ascii=False), encoding="utf-8")
+        _atomic_write_json(path, scope)
     except OSError:
         pass
     return scope
@@ -113,8 +138,57 @@ def load_repo_scope(root: str | Path, cache_dir: str | Path) -> dict:
     return _norm_scope()
 
 
+def save_published_manifest(root: str | Path, cache_dir: str | Path, manifest: dict) -> None:
+    try:
+        _atomic_write_json(_published_file(Path(root), cache_dir), manifest)
+    except OSError:
+        pass
+
+
+def load_published_manifest(root: str | Path, cache_dir: str | Path) -> dict | None:
+    path = _published_file(Path(root), cache_dir)
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def save_build_state(root: str | Path, cache_dir: str | Path, state: dict) -> None:
+    try:
+        _atomic_write_json(_build_state_file(Path(root), cache_dir), state)
+    except OSError:
+        pass
+
+
+def load_build_state(root: str | Path, cache_dir: str | Path) -> dict | None:
+    path = _build_state_file(Path(root), cache_dir)
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def commit_parse_cache(root: str | Path, cache_dir: str | Path, cache_payload: dict) -> None:
+    try:
+        _atomic_write_json(_cache_file(Path(root), cache_dir), cache_payload)
+    except OSError:
+        pass
+
+
 def remove_repo_cache(root: str | Path, cache_dir: str | Path) -> None:
-    for p in (_cache_file(Path(root), cache_dir), _scope_file(Path(root), cache_dir)):
+    base = Path(root)
+    for p in (
+        _cache_file(base, cache_dir),
+        _scope_file(base, cache_dir),
+        _published_file(base, cache_dir),
+        _build_state_file(base, cache_dir),
+    ):
         try:
             if p.exists():
                 p.unlink()
@@ -123,31 +197,86 @@ def remove_repo_cache(root: str | Path, cache_dir: str | Path) -> None:
 
 
 def read_index_metadata(root: str | Path, cache_dir: str | Path) -> dict:
-    """Inspect current cache metadata and freshness against the repository on disk."""
+    """Inspect published snapshot status, parse health, freshness and latest build error."""
     base = Path(root).resolve()
-    scope = load_repo_scope(base, cache_dir)
+    published = load_published_manifest(base, cache_dir)
+    build_state = load_build_state(base, cache_dir) or {}
+    scope = _norm_scope(
+        (published.get("scope") or {}).get("subdir", ""),
+        (published.get("scope") or {}).get("exclude_patterns"),
+        (published.get("scope") or {}).get("languages"),
+    ) if published else load_repo_scope(base, cache_dir)
+
     cache_path = _cache_file(base, cache_dir)
     current_head = _git_head_sha(base)
-    current_fp = source_fingerprint(
-        base,
-        subdir=scope["subdir"],
-        exclude_patterns=scope["exclude_patterns"],
-        languages=scope["languages"],
-    )
+    try:
+        current_fp = source_fingerprint(
+            base,
+            subdir=scope["subdir"],
+            exclude_patterns=scope["exclude_patterns"],
+            languages=scope["languages"],
+        )
+    except (OSError, ValueError):
+        current_fp = ""
+
     meta = {
         "cached": False,
+        "published": bool(published),
         "stale": True,
         "commit_sha": current_head,
         "indexed_commit_sha": "",
+        "active_snapshot_id": "",
+        "active_commit_sha": "",
+        "active_collection": "",
         "indexed_at": None,
+        "published_at": None,
         "files_total": 0,
         "files_parsed": 0,
         "failed_files": [],
+        "has_parse_errors": False,
+        "is_empty_repo": False,
+        "parse_status": "unindexed",
         "nodes_count": 0,
         "reused_files": 0,
         "reparsed_files": 0,
         "scope": scope,
+        "last_build_status": build_state.get("status"),
+        "last_build_error": build_state.get("error"),
+        "last_build_at": build_state.get("attempted_at"),
+        "last_build_commit_sha": build_state.get("commit_sha", ""),
     }
+
+    if published:
+        failed_files = published.get("failed_files") or []
+        has_parse_errors = bool(published.get("has_parse_errors") or failed_files)
+        is_empty_repo = bool(published.get("is_empty_repo"))
+        parse_status = published.get("parse_status") or (
+            "partial_failure" if has_parse_errors else ("empty_repo" if is_empty_repo else "ok")
+        )
+        fp_ok = bool(current_fp and published.get("fingerprint") == current_fp)
+        last_failed = build_state.get("status") == "failed"
+        meta.update({
+            "cached": True,
+            "published": True,
+            "stale": (not fp_ok) or has_parse_errors or last_failed,
+            "indexed_commit_sha": published.get("commit_sha", ""),
+            "active_snapshot_id": published.get("snapshot_id", ""),
+            "active_commit_sha": published.get("commit_sha", ""),
+            "active_collection": published.get("collection_name", ""),
+            "indexed_at": published.get("published_at") or published.get("indexed_at"),
+            "published_at": published.get("published_at"),
+            "files_total": published.get("files_total", 0),
+            "files_parsed": published.get("files_parsed", 0),
+            "failed_files": failed_files,
+            "has_parse_errors": has_parse_errors,
+            "is_empty_repo": is_empty_repo,
+            "parse_status": parse_status,
+            "nodes_count": published.get("nodes_count", 0),
+            "reused_files": published.get("reused_files", 0),
+            "reparsed_files": published.get("reparsed_files", 0),
+        })
+        return meta
+
     if not cache_path.exists():
         return meta
     try:
@@ -157,15 +286,24 @@ def read_index_metadata(root: str | Path, cache_dir: str | Path) -> dict:
 
     stored_meta = data.get("meta") or {}
     version_ok = data.get("version") == _CACHE_VERSION
-    fp_ok = data.get("fingerprint") == current_fp
+    fp_ok = bool(current_fp and data.get("fingerprint") == current_fp)
+    failed_files = stored_meta.get("failed_files") or []
+    has_parse_errors = bool(stored_meta.get("has_parse_errors") or failed_files)
+    is_empty_repo = bool(stored_meta.get("is_empty_repo"))
+    parse_status = stored_meta.get("parse_status") or (
+        "partial_failure" if has_parse_errors else ("empty_repo" if is_empty_repo else "ok")
+    )
     meta.update({
         "cached": version_ok,
-        "stale": not (version_ok and fp_ok),
+        "stale": not (version_ok and fp_ok and not has_parse_errors),
         "indexed_commit_sha": stored_meta.get("commit_sha", ""),
         "indexed_at": stored_meta.get("indexed_at"),
         "files_total": stored_meta.get("files_total", 0),
         "files_parsed": stored_meta.get("files_parsed", 0),
-        "failed_files": stored_meta.get("failed_files", []),
+        "failed_files": failed_files,
+        "has_parse_errors": has_parse_errors,
+        "is_empty_repo": is_empty_repo,
+        "parse_status": parse_status,
         "nodes_count": len(data.get("nodes", [])),
         "reused_files": stored_meta.get("reused_files", 0),
         "reparsed_files": stored_meta.get("reparsed_files", 0),
@@ -173,18 +311,29 @@ def read_index_metadata(root: str | Path, cache_dir: str | Path) -> dict:
     return meta
 
 
-def parse_repo_cached(root: str | Path, cache_dir: str | Path,
-                      parser=parse_repo, subdir: str | None = None,
-                      exclude_patterns: list[str] | None = None,
-                      languages: list[str] | None = None) -> list[CodeNode]:
-    """Incrementally parse only changed/added files, reusing cached AST nodes for unchanged files."""
+def parse_repo_with_meta(
+    root: str | Path,
+    cache_dir: str | Path,
+    *,
+    subdir: str | None = None,
+    exclude_patterns: list[str] | None = None,
+    languages: list[str] | None = None,
+    commit_cache: bool = True,
+    cache_key_root: str | Path | None = None,
+) -> tuple[list[CodeNode], dict, dict]:
+    """Incrementally parse files, ALWAYS retrying previously failed files.
+
+    When commit_cache=False, does not overwrite on-disk cache until caller commits it.
+    cache_key_root lets callers parse a temporary worktree while keying cache to the main repo dir.
+    """
     base = Path(root).resolve()
+    key_root = Path(cache_key_root).resolve() if cache_key_root is not None else base
     if subdir is None and exclude_patterns is None and languages is None:
-        scope = load_repo_scope(base, cache_dir)
+        scope = load_repo_scope(key_root, cache_dir)
     else:
         scope = _norm_scope(subdir or "", exclude_patterns, languages)
 
-    cache_path = _cache_file(base, cache_dir)
+    cache_path = _cache_file(key_root, cache_dir)
     fingerprint = source_fingerprint(
         base,
         subdir=scope["subdir"],
@@ -196,38 +345,24 @@ def parse_repo_cached(root: str | Path, cache_dir: str | Path,
     if cache_path.exists():
         try:
             prev_data = json.loads(cache_path.read_text(encoding="utf-8"))
-            if prev_data.get("version") == _CACHE_VERSION and prev_data.get("fingerprint") == fingerprint:
-                return [CodeNode(**node) for node in prev_data.get("nodes", [])]
         except (OSError, ValueError, TypeError):
             prev_data = None
 
-    # Custom parser function (e.g. unit test double) falls back to full call
-    if parser is not parse_repo:
-        nodes = parser(str(base))
-        meta = {
-            "commit_sha": _git_head_sha(base),
-            "indexed_at": datetime.now(timezone.utc).isoformat(),
-            "files_total": 0,
-            "files_parsed": 0,
-            "failed_files": [],
-            "reused_files": 0,
-            "reparsed_files": 0,
-        }
-        try:
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            cache_path.write_text(
-                json.dumps({
-                    "version": _CACHE_VERSION,
-                    "fingerprint": fingerprint,
-                    "scope": scope,
-                    "meta": meta,
-                    "nodes": [asdict(n) for n in nodes],
-                }),
-                encoding="utf-8",
-            )
-        except OSError:
-            pass
-        return nodes
+    # Whole-repo fast path is ONLY valid when previous parse had zero failed files.
+    if isinstance(prev_data, dict) and prev_data.get("version") == _CACHE_VERSION:
+        prev_meta = prev_data.get("meta") or {}
+        prev_failed = prev_meta.get("failed_files") or []
+        prev_has_errors = bool(prev_meta.get("has_parse_errors") or prev_failed)
+        if prev_data.get("fingerprint") == fingerprint and not prev_has_errors:
+            nodes = [CodeNode(**node) for node in prev_data.get("nodes", [])]
+            meta = dict(prev_meta)
+            meta.setdefault("commit_sha", _git_head_sha(base))
+            meta.setdefault("fingerprint", fingerprint)
+            meta.setdefault("scope", scope)
+            meta.setdefault("has_parse_errors", False)
+            meta.setdefault("is_empty_repo", len(nodes) == 0 and meta.get("files_total", 0) == 0)
+            meta.setdefault("parse_status", "empty_repo" if meta["is_empty_repo"] else "ok")
+            return nodes, meta, prev_data
 
     prev_files: dict = {}
     if isinstance(prev_data, dict) and prev_data.get("version") == _CACHE_VERSION:
@@ -250,12 +385,11 @@ def parse_repo_cached(root: str | Path, cache_dir: str | Path,
             continue
 
         cached_entry = prev_files.get(rel)
-        if cached_entry and cached_entry.get("sig") == sig:
+        # Never reuse a previously failed file entry; always retry parsing it.
+        if cached_entry and cached_entry.get("sig") == sig and not cached_entry.get("error"):
             reused_count += 1
             entry_nodes = [CodeNode(**n) for n in cached_entry.get("nodes", [])]
             all_nodes.extend(entry_nodes)
-            if cached_entry.get("error"):
-                failed_files.append({"path": rel, "error": cached_entry["error"]})
             new_files_map[rel] = cached_entry
             continue
 
@@ -281,28 +415,99 @@ def parse_repo_cached(root: str | Path, cache_dir: str | Path,
                 rn.node_id = f"{rel}:README:1"
         all_nodes.extend(readme_nodes)
 
+    has_parse_errors = bool(failed_files)
+    is_empty_repo = len(source_files) == 0 and len(all_nodes) == 0 and not has_parse_errors
+    parse_status = "partial_failure" if has_parse_errors else ("empty_repo" if is_empty_repo else "ok")
+
     meta = {
         "commit_sha": _git_head_sha(base),
+        "fingerprint": fingerprint,
+        "scope": scope,
         "indexed_at": datetime.now(timezone.utc).isoformat(),
         "files_total": len(source_files),
         "files_parsed": len(source_files) - len(failed_files),
         "failed_files": failed_files[:50],
+        "has_parse_errors": has_parse_errors,
+        "is_empty_repo": is_empty_repo,
+        "parse_status": parse_status,
         "reused_files": reused_count,
         "reparsed_files": reparsed_count,
     }
-    try:
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        cache_path.write_text(
-            json.dumps({
-                "version": _CACHE_VERSION,
-                "fingerprint": fingerprint,
-                "scope": scope,
-                "meta": meta,
-                "files": new_files_map,
-                "nodes": [asdict(n) for n in all_nodes],
-            }),
-            encoding="utf-8",
+    cache_payload = {
+        "version": _CACHE_VERSION,
+        "fingerprint": fingerprint,
+        "scope": scope,
+        "meta": meta,
+        "files": new_files_map,
+        "nodes": [asdict(n) for n in all_nodes],
+    }
+    if commit_cache:
+        commit_parse_cache(key_root, cache_dir, cache_payload)
+    return all_nodes, meta, cache_payload
+
+
+def parse_repo_cached(root: str | Path, cache_dir: str | Path,
+                      parser=parse_repo, subdir: str | None = None,
+                      exclude_patterns: list[str] | None = None,
+                      languages: list[str] | None = None) -> list[CodeNode]:
+    """Incrementally parse only changed/added files, retrying any previously failed files."""
+    base = Path(root).resolve()
+    if parser is parse_repo:
+        nodes, _meta, _payload = parse_repo_with_meta(
+            base,
+            cache_dir,
+            subdir=subdir,
+            exclude_patterns=exclude_patterns,
+            languages=languages,
+            commit_cache=True,
         )
-    except OSError:
-        pass
-    return all_nodes
+        return nodes
+
+    # Custom parser function (e.g. unit test double) falls back to full call
+    if subdir is None and exclude_patterns is None and languages is None:
+        scope = load_repo_scope(base, cache_dir)
+    else:
+        scope = _norm_scope(subdir or "", exclude_patterns, languages)
+    cache_path = _cache_file(base, cache_dir)
+    fingerprint = source_fingerprint(
+        base,
+        subdir=scope["subdir"],
+        exclude_patterns=scope["exclude_patterns"],
+        languages=scope["languages"],
+    )
+    if cache_path.exists():
+        try:
+            prev_data = json.loads(cache_path.read_text(encoding="utf-8"))
+            prev_meta = prev_data.get("meta") or {}
+            if (
+                prev_data.get("version") == _CACHE_VERSION
+                and prev_data.get("fingerprint") == fingerprint
+                and not (prev_meta.get("has_parse_errors") or prev_meta.get("failed_files"))
+            ):
+                return [CodeNode(**node) for node in prev_data.get("nodes", [])]
+        except (OSError, ValueError, TypeError):
+            pass
+
+    nodes = parser(str(base))
+    meta = {
+        "commit_sha": _git_head_sha(base),
+        "fingerprint": fingerprint,
+        "scope": scope,
+        "indexed_at": datetime.now(timezone.utc).isoformat(),
+        "files_total": 0,
+        "files_parsed": 0,
+        "failed_files": [],
+        "has_parse_errors": False,
+        "is_empty_repo": len(nodes) == 0,
+        "parse_status": "empty_repo" if len(nodes) == 0 else "ok",
+        "reused_files": 0,
+        "reparsed_files": 0,
+    }
+    commit_parse_cache(base, cache_dir, {
+        "version": _CACHE_VERSION,
+        "fingerprint": fingerprint,
+        "scope": scope,
+        "meta": meta,
+        "nodes": [asdict(n) for n in nodes],
+    })
+    return nodes

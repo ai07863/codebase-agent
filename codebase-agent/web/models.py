@@ -30,6 +30,7 @@ class QueryResponse(BaseModel):
     conversation_id: str | None = None
     trace_id: int | None = None
     commit_sha: str = ""
+    snapshot_id: str = ""
     citations: list[dict] = []
 
 
@@ -87,6 +88,8 @@ class FileView(BaseModel):
     end: int
     total_lines: int
     first_line: int = 1
+    ref: str = ""
+    ref_fallback: bool = False
 
 
 class PRRequest(BaseModel):
@@ -122,6 +125,7 @@ class PRResponse(BaseModel):
     risk_reasons: list[str] = []
     sensitive_files: list[str] = []
     unparsed_files: list[str] = []
+    analysis_warnings: list[str] = []
     diff_truncated: bool = False
     diff_coverage_pct: float = 1.0
     diff_omitted_files: list[str] = []

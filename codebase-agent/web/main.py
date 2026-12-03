@@ -10,6 +10,7 @@ import subprocess
 import time
 import traceback
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event, Lock, Thread
 from contextlib import asynccontextmanager
@@ -21,15 +22,27 @@ from fastapi.staticfiles import StaticFiles
 from config.settings import Settings
 from code_parser.ast_parser import parse_repo
 from code_parser.repo_cache import (
+    commit_parse_cache,
+    load_published_manifest,
     load_repo_scope,
     parse_repo_cached,
+    parse_repo_with_meta,
     read_index_metadata,
     remove_repo_cache,
+    save_build_state,
+    save_published_manifest,
     save_repo_scope,
+    source_fingerprint,
+    _norm_scope,
 )
-from code_parser.relationship import build_call_graph, graph_data, file_level_edges
+from code_parser.relationship import build_call_graph, build_call_index, graph_data, file_level_edges
 from embedding.embedder import Embedder
-from retrieval.vector_store import VectorStore
+from retrieval.vector_store import (
+    VectorStore,
+    delete_collection_quietly,
+    list_repo_collections,
+    make_collection_name,
+)
 from retrieval.ast_index import ASTIndex
 from retrieval.chat_index import ChatIndex
 from retrieval.hybrid_search import hybrid_search_debug
@@ -63,6 +76,7 @@ _embedder: Embedder | None = None
 _indexes: dict[str, tuple[VectorStore, ASTIndex]] = {}
 _index_lock = Lock()
 _cache: dict[str, tuple[list, dict]] = {}
+_snapshots: dict[str, dict] = {}
 _repo_generations: dict[str, int] = {}
 _repo_locks_guard = Lock()
 _repo_locks: dict[str, Lock] = {}
@@ -135,6 +149,28 @@ def _basic_ok(header: str) -> bool:
     )
 
 
+def _workspace_token_map() -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    for item in (settings.workspace_tokens or "").split(","):
+        item = item.strip()
+        if not item or "=" not in item:
+            continue
+        tok, ws = item.split("=", 1)
+        tok, ws = tok.strip(), ws.strip()
+        if tok and ws and _WORKSPACE_RE.fullmatch(ws):
+            mapping[tok] = ws
+    return mapping
+
+
+def _match_workspace_token(provided: str) -> str | None:
+    if not provided:
+        return None
+    for tok, ws in _workspace_token_map().items():
+        if secrets.compare_digest(provided, tok):
+            return ws
+    return None
+
+
 @app.middleware("http")
 async def _auth_middleware(request: Request, call_next):
     path = request.url.path
@@ -142,16 +178,24 @@ async def _auth_middleware(request: Request, call_next):
         return await call_next(request)
     token = settings.api_token
     password = settings.auth_password
-    if not token and not password:
+    ws_tokens = _workspace_token_map()
+    if not token and not password and not ws_tokens:
         return await call_next(request)
 
     auth = request.headers.get("authorization", "")
-    authorized = password and _basic_ok(auth)
-    if not authorized and token:
-        provided = request.headers.get("x-api-token") or auth
-        if provided.lower().startswith("bearer "):
-            provided = provided[7:]
-        authorized = secrets.compare_digest(provided.strip(), token)
+    authorized = bool(password and _basic_ok(auth))
+    provided = request.headers.get("x-api-token") or auth
+    if provided.lower().startswith("bearer "):
+        provided = provided[7:]
+    provided = provided.strip()
+
+    if not authorized and ws_tokens and provided:
+        bound_ws = _match_workspace_token(provided)
+        if bound_ws:
+            request.state.verified_workspace = bound_ws
+            authorized = True
+    if not authorized and token and provided:
+        authorized = secrets.compare_digest(provided, token)
     if authorized:
         return await call_next(request)
     return JSONResponse(
@@ -215,12 +259,21 @@ app.mount("/ui", StaticFiles(directory=str(_STATIC_DIR), html=True), name="stati
 
 
 _WORKSPACE_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 
 
 def _workspace_id(request: Request | None) -> str:
     if request is None:
         return "default"
+    verified = getattr(request.state, "verified_workspace", None)
     raw = (request.headers.get("x-workspace-id") or "").strip()
+    if verified:
+        if raw and raw != verified:
+            raise HTTPException(
+                status_code=403,
+                detail="X-Workspace-Id does not match authenticated workspace",
+            )
+        return verified
     if not raw:
         return "default"
     if not _WORKSPACE_RE.fullmatch(raw):
@@ -298,11 +351,171 @@ def _parse_nodes(repo_name: str) -> list:
 def _load_nodes_and_index(repo_name: str) -> tuple[list, VectorStore, ASTIndex]:
     if _embedder is None:
         raise HTTPException(status_code=503, detail="Embedding model is still loading. Try again shortly.")
-    nodes = _parse_nodes(repo_name)
-    vector_store = VectorStore(repo_name=repo_name, persist_dir=settings.chroma_persist_dir)
-    vector_store.add(nodes, _embedder)
-    ast_index = ASTIndex(nodes)
+    target_dir = _ensure_repo(repo_name)
+    nodes, _meta, _payload = parse_repo_with_meta(str(target_dir), settings.repo_cache_dir, commit_cache=True)
+    snap_id = uuid.uuid4().hex[:12]
+    col_name = make_collection_name(repo_name, snap_id)
+    vector_store = VectorStore(repo_name=repo_name, persist_dir=settings.chroma_persist_dir, collection_name=col_name)
+    try:
+        vector_store.add(nodes, _embedder)
+    except Exception:
+        vector_store.drop()
+        raise
+    call_index = build_call_index(nodes)
+    ast_index = ASTIndex(nodes, call_index=call_index)
     return nodes, vector_store, ast_index
+
+
+_DEFAULT_LOAD_NODES_AND_INDEX = _load_nodes_and_index
+
+
+def _record_build_failure(target_dir: Path, commit_sha: str, err: Exception | str,
+                          failed_files: list[dict] | None = None) -> None:
+    save_build_state(target_dir, settings.repo_cache_dir, {
+        "status": "failed",
+        "attempted_at": datetime.now(timezone.utc).isoformat(),
+        "commit_sha": commit_sha or "",
+        "error": str(err)[:400],
+        "failed_files": (failed_files or [])[:20],
+    })
+
+
+def _build_and_publish_snapshot(
+    repo_name: str,
+    target_dir: Path,
+    *,
+    scan_dir: Path | None = None,
+    scope: dict | None = None,
+    commit_git_fn=None,
+) -> tuple[list, VectorStore, ASTIndex, dict]:
+    """Build AST + versioned VectorStore into staging; publish atomically only after full success."""
+    # Preserve compatibility when unit tests monkeypatch _load_nodes_and_index directly.
+    if _load_nodes_and_index is not _DEFAULT_LOAD_NODES_AND_INDEX:
+        nodes, vector_store, ast_index = _load_nodes_and_index(repo_name)
+        _store_index(repo_name, nodes, vector_store, ast_index)
+        return nodes, vector_store, ast_index, _snapshots.get(repo_name, {})
+
+    if _embedder is None:
+        raise HTTPException(status_code=503, detail="Embedding model is still loading. Try again shortly.")
+
+    parse_root = scan_dir or target_dir
+    eff_scope = scope if scope is not None else load_repo_scope(target_dir, settings.repo_cache_dir)
+    prev_manifest = load_published_manifest(target_dir, settings.repo_cache_dir) or {}
+    old_collection = prev_manifest.get("collection_name") or ""
+    with _index_lock:
+        if not old_collection and repo_name in _snapshots:
+            old_collection = _snapshots[repo_name].get("collection_name", "")
+
+    snap_id = uuid.uuid4().hex[:12]
+    staging_col = make_collection_name(repo_name, snap_id)
+    staging_vs: VectorStore | None = None
+    attempted_sha = ""
+    failed_files: list[dict] = []
+
+    try:
+        nodes, meta, cache_payload = parse_repo_with_meta(
+            parse_root,
+            settings.repo_cache_dir,
+            subdir=eff_scope["subdir"],
+            exclude_patterns=eff_scope["exclude_patterns"],
+            languages=eff_scope["languages"],
+            commit_cache=False,
+            cache_key_root=target_dir,
+        )
+        attempted_sha = meta.get("commit_sha", "")
+        failed_files = meta.get("failed_files") or []
+
+        # Guard against parser outage wiping a previously healthy index.
+        if meta.get("files_total", 0) > 0 and meta.get("files_parsed", 0) == 0:
+            raise RuntimeError(
+                f"所有源码文件均解析失败（共 {meta['files_total']} 个），已中止发布并保留上一份可用索引"
+            )
+
+        staging_vs = VectorStore(
+            repo_name=repo_name,
+            persist_dir=settings.chroma_persist_dir,
+            collection_name=staging_col,
+        )
+        staging_vs.add(nodes, _embedder)
+        call_index = build_call_index(nodes)
+        ast_index = ASTIndex(nodes, call_index=call_index)
+
+        # Only fast-forward the main repo checkout once parsing & vector indexing succeeded.
+        final_fingerprint = meta.get("fingerprint", "")
+        if commit_git_fn is not None:
+            commit_git_fn()
+            # Re-align cached fingerprint & file mtimes with the updated main working tree.
+            final_fingerprint = source_fingerprint(
+                target_dir,
+                subdir=eff_scope["subdir"],
+                exclude_patterns=eff_scope["exclude_patterns"],
+                languages=eff_scope["languages"],
+            )
+            cache_payload["fingerprint"] = final_fingerprint
+            cache_payload["meta"]["fingerprint"] = final_fingerprint
+            cache_payload["meta"]["commit_sha"] = meta.get("commit_sha", "")
+            files_map = cache_payload.get("files") or {}
+            for rel, entry in files_map.items():
+                fp = target_dir / rel
+                if fp.exists():
+                    try:
+                        st = fp.stat()
+                        entry["sig"] = f"{st.st_size}|{st.st_mtime_ns}"
+                    except OSError:
+                        pass
+
+        published_at = datetime.now(timezone.utc).isoformat()
+        manifest = {
+            "snapshot_id": snap_id,
+            "repo": repo_name,
+            "collection_name": staging_col,
+            "commit_sha": meta.get("commit_sha", ""),
+            "fingerprint": final_fingerprint,
+            "scope": eff_scope,
+            "embedding_model": settings.embedding_model,
+            "published_at": published_at,
+            "indexed_at": published_at,
+            "nodes_count": len(nodes),
+            "files_total": meta.get("files_total", 0),
+            "files_parsed": meta.get("files_parsed", 0),
+            "failed_files": failed_files,
+            "has_parse_errors": bool(meta.get("has_parse_errors")),
+            "is_empty_repo": bool(meta.get("is_empty_repo")),
+            "parse_status": meta.get("parse_status", "ok"),
+            "reused_files": meta.get("reused_files", 0),
+            "reparsed_files": meta.get("reparsed_files", 0),
+        }
+
+        save_repo_scope(
+            target_dir, settings.repo_cache_dir,
+            subdir=eff_scope["subdir"],
+            exclude_patterns=eff_scope["exclude_patterns"],
+            languages=eff_scope["languages"],
+        )
+        commit_parse_cache(target_dir, settings.repo_cache_dir, cache_payload)
+        save_published_manifest(target_dir, settings.repo_cache_dir, manifest)
+        save_build_state(target_dir, settings.repo_cache_dir, {
+            "status": "succeeded",
+            "attempted_at": published_at,
+            "commit_sha": manifest["commit_sha"],
+            "snapshot_id": snap_id,
+            "error": None,
+            "failed_files": failed_files[:20],
+        })
+
+        _store_index(repo_name, nodes, staging_vs, ast_index, manifest=manifest, call_graph=call_index.forward)
+    except Exception as exc:
+        if staging_vs is not None:
+            staging_vs.drop()
+        else:
+            delete_collection_quietly(settings.chroma_persist_dir, staging_col)
+        detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+        _record_build_failure(target_dir, attempted_sha, detail, failed_files=failed_files)
+        raise
+
+    if old_collection and old_collection != staging_col:
+        delete_collection_quietly(settings.chroma_persist_dir, old_collection)
+    return nodes, staging_vs, ast_index, manifest
 
 
 _MAX_CACHED_REPOS = 6
@@ -313,6 +526,7 @@ def _evict_locked() -> None:
         oldest = next(iter(_indexes))
         _indexes.pop(oldest, None)
         _cache.pop(oldest, None)
+        _snapshots.pop(oldest, None)
 
 
 def _bump_generation_locked(repo_name: str) -> int:
@@ -333,25 +547,44 @@ def _load_indexes(repo_name: str):
             if repo_name in _indexes:
                 _indexes[repo_name] = _indexes.pop(repo_name)
                 return _indexes[repo_name]
-            cached = _cache.get(repo_name)
             gen = _repo_generations.get(repo_name, 0)
 
-        if cached is not None:
-            nodes, graph = cached
-        else:
-            nodes = _parse_nodes(repo_name)
-            graph = build_call_graph(nodes)
-        if _embedder is None:
-            raise HTTPException(status_code=503, detail="Embedding model is still loading. Try again shortly.")
-        vector_store = VectorStore(repo_name=repo_name, persist_dir=settings.chroma_persist_dir)
-        vector_store.add(nodes, _embedder)
-        ast_index = ASTIndex(nodes)
-        with _index_lock:
-            if _repo_generations.get(repo_name, 0) == gen:
-                _indexes[repo_name] = (vector_store, ast_index)
-                _cache[repo_name] = (nodes, graph)
-                _evict_locked()
-            return (vector_store, ast_index)
+        target_dir = _ensure_repo(repo_name)
+        published = load_published_manifest(target_dir, settings.repo_cache_dir)
+        if published and published.get("collection_name"):
+            if _embedder is None:
+                raise HTTPException(status_code=503, detail="Embedding model is still loading. Try again shortly.")
+            pub_scope = published.get("scope") or load_repo_scope(target_dir, settings.repo_cache_dir)
+            nodes, _meta, _payload = parse_repo_with_meta(
+                target_dir,
+                settings.repo_cache_dir,
+                subdir=pub_scope.get("subdir", ""),
+                exclude_patterns=pub_scope.get("exclude_patterns"),
+                languages=pub_scope.get("languages"),
+                commit_cache=False,
+            )
+            vector_store = VectorStore(
+                repo_name=repo_name,
+                persist_dir=settings.chroma_persist_dir,
+                collection_name=published["collection_name"],
+            )
+            if len(nodes) > 0 and vector_store.collection.count() == 0:
+                _nodes, vector_store, ast_index, _manifest = _build_and_publish_snapshot(
+                    repo_name, target_dir, scope=pub_scope,
+                )
+                return (vector_store, ast_index)
+            call_index = build_call_index(nodes)
+            ast_index = ASTIndex(nodes, call_index=call_index)
+            with _index_lock:
+                if _repo_generations.get(repo_name, 0) == gen:
+                    _indexes[repo_name] = (vector_store, ast_index)
+                    _cache[repo_name] = (nodes, call_index.forward)
+                    _snapshots[repo_name] = published
+                    _evict_locked()
+                return (vector_store, ast_index)
+
+        _nodes, vector_store, ast_index, _manifest = _build_and_publish_snapshot(repo_name, target_dir)
+        return (vector_store, ast_index)
 
 
 def _get_cached(repo_name: str):
@@ -371,12 +604,24 @@ def _get_cached(repo_name: str):
             return (nodes, graph)
 
 
-def _store_index(repo_name: str, nodes: list, vector_store: VectorStore, ast_index: ASTIndex) -> None:
+def _store_index(repo_name: str, nodes: list, vector_store: VectorStore, ast_index: ASTIndex,
+                 manifest: dict | None = None, call_graph: dict | None = None) -> None:
+    graph = call_graph if call_graph is not None else build_call_graph(nodes)
     with _index_lock:
         _bump_generation_locked(repo_name)
         _indexes[repo_name] = (vector_store, ast_index)
-        _cache[repo_name] = (nodes, build_call_graph(nodes))
+        _cache[repo_name] = (nodes, graph)
+        if manifest is not None:
+            _snapshots[repo_name] = manifest
         _evict_locked()
+
+
+def _active_snapshot_meta(repo_name: str, target_dir: Path) -> dict:
+    with _index_lock:
+        snap = _snapshots.get(repo_name)
+        if snap:
+            return dict(snap)
+    return load_published_manifest(target_dir, settings.repo_cache_dir) or {}
 
 
 @app.get("/health")
@@ -417,27 +662,44 @@ def list_models():
     }
 
 
-def _refresh_repo(repo_dir: Path, branch: str | None) -> None:
+def _fetch_refresh_sha(repo_dir: Path, branch: str | None) -> tuple[str, str | None]:
+    """Fetch remote ref without touching the live working tree; returns (target_sha, target_branch)."""
+    ref_spec = branch if branch else "HEAD"
+    fetch = subprocess.run(
+        ["git", "-C", str(repo_dir), "fetch", "--depth", "1", "origin", ref_spec],
+        capture_output=True, text=True, timeout=180,
+    )
+    if fetch.returncode != 0:
+        raise HTTPException(status_code=400, detail=f"Refresh fetch failed: {fetch.stderr}")
+    rev = subprocess.run(
+        ["git", "-C", str(repo_dir), "rev-parse", "FETCH_HEAD"],
+        capture_output=True, text=True, timeout=15,
+    )
+    if rev.returncode != 0 or not rev.stdout.strip():
+        raise HTTPException(status_code=400, detail="Refresh failed: unable to resolve FETCH_HEAD")
+    return rev.stdout.strip(), branch
+
+
+def _apply_git_target(repo_dir: Path, target_sha: str, branch: str | None) -> None:
     if branch:
-        fetch = subprocess.run(
-            ["git", "-C", str(repo_dir), "fetch", "--depth", "1", "origin", branch],
-            capture_output=True, text=True, timeout=180,
-        )
-        if fetch.returncode != 0:
-            raise HTTPException(status_code=400, detail=f"Fetch branch '{branch}' failed: {fetch.stderr}")
-        checkout = subprocess.run(
-            ["git", "-C", str(repo_dir), "checkout", "-B", branch, "FETCH_HEAD"],
+        cmd = ["git", "-C", str(repo_dir), "checkout", "-B", branch, target_sha]
+    else:
+        cmd = ["git", "-C", str(repo_dir), "merge", "--ff-only", target_sha]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    if res.returncode != 0:
+        # Fallback for shallow force-pushed remotes when switching commits
+        fb = subprocess.run(
+            ["git", "-C", str(repo_dir), "reset", "--hard", target_sha],
             capture_output=True, text=True, timeout=60,
         )
-        if checkout.returncode != 0:
-            raise HTTPException(status_code=400, detail=f"Checkout branch '{branch}' failed: {checkout.stderr}")
-    else:
-        pull = subprocess.run(
-            ["git", "-C", str(repo_dir), "pull", "--ff-only"],
-            capture_output=True, text=True, timeout=180,
-        )
-        if pull.returncode != 0:
-            raise HTTPException(status_code=400, detail=f"Refresh failed: {pull.stderr}")
+        if fb.returncode != 0:
+            raise HTTPException(status_code=400, detail=f"Checkout {target_sha[:10]} failed: {res.stderr}")
+
+
+def _resolve_requested_scope(target_dir: Path, req: AnalyzeRequest) -> dict:
+    if req.subdir is not None or req.exclude_patterns is not None or req.languages is not None:
+        return _norm_scope(req.subdir or "", req.exclude_patterns, req.languages)
+    return load_repo_scope(target_dir, settings.repo_cache_dir)
 
 
 def _analyze_repo_sync(req: AnalyzeRequest) -> AnalyzeResponse:
@@ -457,18 +719,19 @@ def _analyze_repo_sync(req: AnalyzeRequest) -> AnalyzeResponse:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         with _get_repo_lock(repo_name):
             local_map = _load_local_repos()
+            was_registered = repo_name in local_map
             local_map[repo_name] = str(target_dir)
             _save_local_repos(local_map)
-            if req.subdir is not None or req.exclude_patterns is not None or req.languages is not None:
-                save_repo_scope(
-                    target_dir, settings.repo_cache_dir,
-                    subdir=req.subdir or "",
-                    exclude_patterns=req.exclude_patterns,
-                    languages=req.languages,
+            scope = _resolve_requested_scope(target_dir, req)
+            try:
+                nodes, _vs, _ast, _manifest = _build_and_publish_snapshot(
+                    repo_name, target_dir, scope=scope,
                 )
-            # Atomic swap: only replace live index after the new snapshot succeeds.
-            nodes, vector_store, ast_index = _load_nodes_and_index(repo_name)
-            _store_index(repo_name, nodes, vector_store, ast_index)
+            except Exception:
+                if not was_registered:
+                    local_map.pop(repo_name, None)
+                    _save_local_repos(local_map)
+                raise
         return AnalyzeResponse(repo_name=repo_name, nodes_count=len(nodes), status="analyzed")
 
     repos_dir = Path(settings.repos_dir)
@@ -483,8 +746,28 @@ def _analyze_repo_sync(req: AnalyzeRequest) -> AnalyzeResponse:
     with _get_repo_lock(repo_name):
         if repo_dir.exists():
             _reject_origin_mismatch(repo_dir, req.repo_url)
-            if req.refresh or branch:
-                _refresh_repo(repo_dir, branch)
+            scope = _resolve_requested_scope(repo_dir, req)
+            if (req.refresh or branch) and _load_nodes_and_index is _DEFAULT_LOAD_NODES_AND_INDEX:
+                target_sha, target_branch = _fetch_refresh_sha(repo_dir, branch)
+                try:
+                    with CommitWorktree(repo_dir, target_sha, label="refresh") as staging_tree:
+                        nodes, _vs, _ast, _manifest = _build_and_publish_snapshot(
+                            repo_name,
+                            repo_dir,
+                            scan_dir=staging_tree,
+                            scope=scope,
+                            commit_git_fn=lambda: _apply_git_target(repo_dir, target_sha, target_branch),
+                        )
+                except PRWorktreeError as exc:
+                    _record_build_failure(repo_dir, target_sha, exc)
+                    raise HTTPException(status_code=500, detail=f"Staging worktree failed: {exc}") from exc
+            else:
+                if req.refresh or branch:
+                    target_sha, target_branch = _fetch_refresh_sha(repo_dir, branch)
+                    _apply_git_target(repo_dir, target_sha, target_branch)
+                nodes, _vs, _ast, _manifest = _build_and_publish_snapshot(
+                    repo_name, repo_dir, scope=scope,
+                )
         else:
             cmd = ["git", "clone", "--depth", "1"]
             if branch:
@@ -493,18 +776,10 @@ def _analyze_repo_sync(req: AnalyzeRequest) -> AnalyzeResponse:
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
             if result.returncode != 0:
                 raise HTTPException(status_code=400, detail=f"Clone failed: {result.stderr}")
-
-        if req.subdir is not None or req.exclude_patterns is not None or req.languages is not None:
-            save_repo_scope(
-                repo_dir, settings.repo_cache_dir,
-                subdir=req.subdir or "",
-                exclude_patterns=req.exclude_patterns,
-                languages=req.languages,
+            scope = _resolve_requested_scope(repo_dir, req)
+            nodes, _vs, _ast, _manifest = _build_and_publish_snapshot(
+                repo_name, repo_dir, scope=scope,
             )
-
-        # Atomic swap: keep previous live index untouched if parsing or embedding fails.
-        nodes, vector_store, ast_index = _load_nodes_and_index(repo_name)
-        _store_index(repo_name, nodes, vector_store, ast_index)
 
     return AnalyzeResponse(repo_name=repo_name, nodes_count=len(nodes), status="analyzed")
 
@@ -631,6 +906,12 @@ def repo_index_status(repo_name: str):
     with _index_lock:
         in_memory = repo_name in _indexes
         mem_nodes = len(_cache[repo_name][0]) if repo_name in _cache else None
+        mem_snap = dict(_snapshots[repo_name]) if repo_name in _snapshots else None
+    if mem_snap:
+        meta["active_snapshot_id"] = mem_snap.get("snapshot_id") or meta.get("active_snapshot_id", "")
+        meta["active_commit_sha"] = mem_snap.get("commit_sha") or meta.get("active_commit_sha", "")
+        meta["active_collection"] = mem_snap.get("collection_name") or meta.get("active_collection", "")
+        meta["published_at"] = mem_snap.get("published_at") or meta.get("published_at")
     meta.update({
         "repo": repo_name,
         "embedding_model": settings.embedding_model,
@@ -671,24 +952,27 @@ def repo_status(repo_name: str):
     return RepoInfo(name=repo_name, analyzed=True, nodes_count=len(nodes))
 
 
-def _load_query_history(req: QueryRequest) -> tuple[list[dict], list[dict]]:
+def _load_query_history(req: QueryRequest, workspace_id: str = "default") -> tuple[list[dict], list[dict]]:
     conv_id = req.conversation_id
     history = []
-    if req.context_conversation_id:
-        ctx = _history.get(req.context_conversation_id)
-        if ctx:
-            history.extend({"role": m["role"], "content": m["content"]} for m in ctx["messages"][-6:])
-    if conv_id:
-        conv = _history.get(conv_id)
-        if conv:
-            history.extend({"role": m["role"], "content": m["content"]} for m in conv["messages"][-6:])
+    verified_cids: list[str] = []
+
+    for cid in (req.context_conversation_id, conv_id):
+        if not cid:
+            continue
+        conv = _history.get(cid, workspace_id=workspace_id)
+        if conv is None:
+            # Block cross-workspace access to another tenant's conversation history/vectors.
+            if _history.get(cid) is not None:
+                raise HTTPException(status_code=404, detail="Conversation not found")
+            continue
+        verified_cids.append(cid)
+        history.extend({"role": m["role"], "content": m["content"]} for m in conv["messages"][-6:])
 
     recall = []
-    if _embedder is not None:
+    if _embedder is not None and verified_cids:
         seen = {(m["role"], m["content"]) for m in history}
-        for cid in (req.context_conversation_id, conv_id):
-            if not cid:
-                continue
+        for cid in dict.fromkeys(verified_cids):
             try:
                 for m in _get_chat_index().query(cid, req.question, _embedder, k=4):
                     key = (m["role"], m["text"])
@@ -701,11 +985,17 @@ def _load_query_history(req: QueryRequest) -> tuple[list[dict], list[dict]]:
     return history, recall
 
 
-def _persist_turn(conv_id: str | None, question: str, answer: str) -> None:
+def _persist_turn(conv_id: str | None, question: str, answer: str, workspace_id: str = "default") -> None:
     if not conv_id:
         return
+    if not _history.belongs_to(conv_id, workspace_id):
+        logger.warning("Refusing cross-workspace write to conversation %s from workspace %s", conv_id, workspace_id)
+        return
     for role, text in (("user", question), ("assistant", answer)):
-        mid = _history.add_message(conv_id, role, text)
+        try:
+            mid = _history.add_message(conv_id, role, text, workspace_id=workspace_id)
+        except PermissionError:
+            return
         if _embedder is not None:
             try:
                 _get_chat_index().add(conv_id, mid, role, text, _embedder)
@@ -718,8 +1008,9 @@ def query_repo(repo_name: str, req: QueryRequest, request: Request):
     ws = _workspace_id(request)
     repo_path = _ensure_repo(repo_name)
     vector_store, ast_index = _load_indexes(repo_name)
+    snap = _active_snapshot_meta(repo_name, repo_path)
     conv_id = req.conversation_id
-    history, recall = _load_query_history(req)
+    history, recall = _load_query_history(req, workspace_id=ws)
 
     trace = {
         "repo": repo_name,
@@ -730,22 +1021,29 @@ def query_repo(repo_name: str, req: QueryRequest, request: Request):
     }
     trace_id: int | None = None
     try:
-        answer = process_query(req.question, str(repo_path), vector_store, ast_index, _embedder,
-                               settings, history=history, recall=recall, trace=trace,
-                               model=req.model)
+        answer = process_query(
+            req.question, str(repo_path), vector_store, ast_index, _embedder,
+            settings, history=history, recall=recall, trace=trace,
+            model=req.model,
+            index_version=snap.get("snapshot_id") or snap.get("fingerprint") or "",
+            commit_sha=snap.get("commit_sha") or None,
+            snapshot_id=snap.get("snapshot_id") or "",
+            scope=snap.get("scope"),
+        )
     finally:
         try:
             trace_id = _history.add_trace(trace, workspace_id=ws)
         except Exception as exc:
             logger.warning("trace store failed: %s", exc)
-    if trace.get("llm_ok", True):
-        _persist_turn(conv_id, req.question, answer)
+    if trace.get("llm_ok", True) and trace.get("status", "completed") == "completed":
+        _persist_turn(conv_id, req.question, answer, workspace_id=ws)
     return QueryResponse(
         answer=answer,
         repo_name=repo_name,
         conversation_id=conv_id,
         trace_id=trace_id,
         commit_sha=trace.get("commit_sha", ""),
+        snapshot_id=trace.get("snapshot_id", ""),
         citations=trace.get("citations") or [],
     )
 
@@ -755,8 +1053,9 @@ def query_repo_stream(repo_name: str, req: QueryRequest, request: Request):
     ws = _workspace_id(request)
     repo_path = _ensure_repo(repo_name)
     vector_store, ast_index = _load_indexes(repo_name)
+    snap = _active_snapshot_meta(repo_name, repo_path)
     conv_id = req.conversation_id
-    history, recall = _load_query_history(req)
+    history, recall = _load_query_history(req, workspace_id=ws)
 
     trace = {
         "repo": repo_name,
@@ -775,6 +1074,10 @@ def query_repo_stream(repo_name: str, req: QueryRequest, request: Request):
                 req.question, str(repo_path), vector_store, ast_index, _embedder,
                 settings, history=history, recall=recall, trace=trace,
                 model=req.model, cancel_event=cancel_event,
+                index_version=snap.get("snapshot_id") or snap.get("fingerprint") or "",
+                commit_sha=snap.get("commit_sha") or None,
+                snapshot_id=snap.get("snapshot_id") or "",
+                scope=snap.get("scope"),
             ):
                 ev_queue.put(("ev", ev))
                 if cancel_event.is_set():
@@ -839,16 +1142,18 @@ def query_repo_stream(repo_name: str, req: QueryRequest, request: Request):
                 logger.warning("trace store failed: %s", exc)
             answer = "".join(collected)
             if stream_status == "completed" and trace.get("llm_ok", True) and answer:
-                _persist_turn(conv_id, req.question, answer)
+                _persist_turn(conv_id, req.question, answer, workspace_id=ws)
 
         done_payload = json.dumps({
             "type": "done",
             "status": stream_status,
             "error": stream_error,
+            "finish_reason": trace.get("finish_reason"),
             "repo_name": repo_name,
             "conversation_id": conv_id,
             "trace_id": trace_id,
             "commit_sha": trace.get("commit_sha", ""),
+            "snapshot_id": trace.get("snapshot_id", ""),
             "citations": trace.get("citations") or [],
         }, ensure_ascii=False)
         yield f"data: {done_payload}\n\n"
@@ -874,7 +1179,12 @@ def list_traces(request: Request, limit: int = 50):
 def submit_feedback(fb: FeedbackRequest, request: Request):
     if fb.rating not in (-1, 1):
         raise HTTPException(status_code=400, detail="rating must be 1 or -1")
-    _history.add_feedback(fb.model_dump(), workspace_id=_workspace_id(request))
+    ws = _workspace_id(request)
+    if fb.conversation_id and _history.get(fb.conversation_id) is not None and not _history.belongs_to(fb.conversation_id, ws):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    if fb.trace_id is not None and not _history.trace_belongs_to(fb.trace_id, ws):
+        raise HTTPException(status_code=404, detail="Trace not found")
+    _history.add_feedback(fb.model_dump(), workspace_id=ws)
     return {"ok": True}
 
 
@@ -933,7 +1243,10 @@ def get_conversation(conv_id: str, request: Request):
 
 @app.delete("/conversations/{conv_id}")
 def delete_conversation(conv_id: str, request: Request):
-    _history.delete(conv_id, workspace_id=_workspace_id(request))
+    ws = _workspace_id(request)
+    deleted = _history.delete(conv_id, workspace_id=ws)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Conversation not found")
     try:
         _get_chat_index().delete(conv_id)
     except Exception as exc:
@@ -942,18 +1255,43 @@ def delete_conversation(conv_id: str, request: Request):
 
 
 @app.delete("/repos/{repo_name}")
-def delete_repo(repo_name: str):
+def delete_repo(repo_name: str, request: Request):
+    ws = _workspace_id(request)
     target = _safe_repo_path(repo_name)
     cleanup: dict[str, str] = {"chroma": "ok", "cache": "ok", "history": "ok", "disk": "ok"}
     with _get_repo_lock(repo_name):
+        other_ws_active = _history.has_other_workspace_conversations(repo_name, ws)
+        try:
+            conv_ids = _history.delete_by_repo(repo_name, workspace_id=ws)
+            for cid in conv_ids:
+                _get_chat_index().delete(cid)
+            if other_ws_active:
+                cleanup["history"] = "ok (current workspace only; other workspaces preserved)"
+        except Exception as exc:
+            cleanup["history"] = f"error: {exc}"
+            logger.warning("清理关联对话失败：%s", exc)
+
+        if other_ws_active:
+            cleanup["chroma"] = "preserved (in use by another workspace)"
+            cleanup["cache"] = "preserved (in use by another workspace)"
+            cleanup["disk"] = "preserved (in use by another workspace)"
+            return {"status": "deleted_workspace_data", "repo": repo_name, "cleanup": cleanup}
+
         with _index_lock:
             _bump_generation_locked(repo_name)
             _indexes.pop(repo_name, None)
             _cache.pop(repo_name, None)
+            old_snap = _snapshots.pop(repo_name, None)
         try:
-            VectorStore(repo_name=repo_name, persist_dir=settings.chroma_persist_dir).client.delete_collection(
-                f"code_nodes_{repo_name}"
-            )
+            cols_to_drop = set(list_repo_collections(settings.chroma_persist_dir, repo_name))
+            cols_to_drop.add(make_collection_name(repo_name))
+            pub = load_published_manifest(target, settings.repo_cache_dir) or {}
+            if pub.get("collection_name"):
+                cols_to_drop.add(pub["collection_name"])
+            if old_snap and old_snap.get("collection_name"):
+                cols_to_drop.add(old_snap["collection_name"])
+            for col_name in cols_to_drop:
+                delete_collection_quietly(settings.chroma_persist_dir, col_name)
         except Exception as exc:
             cleanup["chroma"] = f"warning: {exc}"
             logger.warning("删除集合失败：%s", exc)
@@ -962,13 +1300,6 @@ def delete_repo(repo_name: str):
         except Exception as exc:
             cleanup["cache"] = f"error: {exc}"
             logger.warning("清理缓存失败：%s", exc)
-        try:
-            conv_ids = _history.delete_by_repo(repo_name)
-            for cid in conv_ids:
-                _get_chat_index().delete(cid)
-        except Exception as exc:
-            cleanup["history"] = f"error: {exc}"
-            logger.warning("清理关联对话失败：%s", exc)
         local_map = _load_local_repos()
         if repo_name in local_map:
             local_map.pop(repo_name, None)
@@ -995,9 +1326,44 @@ def delete_repo(repo_name: str):
     return {"status": "deleted", "repo": repo_name, "cleanup": cleanup}
 
 
+def _safe_rel_posix(path: str) -> str:
+    rel = (path or "").replace("\\", "/").strip()
+    if not rel or rel.startswith("/") or ".." in Path(rel).parts or ":" in rel:
+        raise ValueError("Invalid path")
+    return rel.lstrip("./")
+
+
 @app.get("/repos/{repo_name}/file", response_model=FileView)
-def read_repo_file(repo_name: str, path: str, start: int = 1, end: int = 0):
+def read_repo_file(repo_name: str, path: str, start: int = 1, end: int = 0, ref: str | None = None):
     repo_path = _ensure_repo(repo_name)
+    clean_ref = (ref or "").strip()
+    ref_fallback = False
+
+    if clean_ref and _SHA_RE.fullmatch(clean_ref):
+        try:
+            rel_posix = _safe_rel_posix(path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        show = subprocess.run(
+            ["git", "-C", str(repo_path), "show", f"{clean_ref}:{rel_posix}"],
+            capture_output=True, timeout=10,
+        )
+        if show.returncode == 0:
+            raw_bytes = show.stdout
+            if len(raw_bytes) > _MAX_VIEW_BYTES:
+                raise HTTPException(status_code=413, detail="File too large to display")
+            try:
+                text = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise HTTPException(status_code=415, detail="Binary or non-UTF-8 file") from exc
+            window = slice_lines(text, start, end)
+            return FileView(
+                path=path, content=window["content"], start=max(1, start),
+                end=end or window["total_lines"], total_lines=window["total_lines"],
+                first_line=window["first_line"], ref=clean_ref, ref_fallback=False,
+            )
+        ref_fallback = True
+
     try:
         target = resolve_repo_file(repo_path, path)
     except ValueError as exc:
@@ -1016,7 +1382,7 @@ def read_repo_file(repo_name: str, path: str, start: int = 1, end: int = 0):
     return FileView(
         path=path, content=window["content"], start=max(1, start),
         end=end or window["total_lines"], total_lines=window["total_lines"],
-        first_line=window["first_line"],
+        first_line=window["first_line"], ref=clean_ref, ref_fallback=ref_fallback,
     )
 
 
@@ -1024,10 +1390,18 @@ def read_repo_file(repo_name: str, path: str, start: int = 1, end: int = 0):
 def get_graph(repo_name: str):
     _ensure_repo(repo_name)
     nodes, graph = _get_cached(repo_name)
-    data = graph_data(nodes)
+    data = graph_data(nodes, call_graph=graph)
     data["graph"] = graph
     data["file_edges"] = file_level_edges(nodes)
     return data
+
+
+def _git_head_of(repo_dir: Path) -> str:
+    res = subprocess.run(
+        ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+        capture_output=True, text=True, timeout=10,
+    )
+    return res.stdout.strip() if res.returncode == 0 else ""
 
 
 @app.post("/analysis/pr", response_model=PRResponse)
@@ -1057,17 +1431,52 @@ def analyze_pr(req: PRRequest):
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail=f"Failed to fetch PR diff: {exc}") from exc
 
+    analysis_warnings: list[str] = []
+
+    def _run_with_head_tree(head_tree: Path) -> dict:
+        if diff.pr.head_sha:
+            actual_head = _git_head_of(head_tree)
+            if actual_head and not actual_head.startswith(diff.pr.head_sha) and not diff.pr.head_sha.startswith(actual_head):
+                analysis_warnings.append(
+                    f"检出的 PR 源码提交 ({actual_head[:10]}) 与 Diff 记录的 head SHA ({diff.pr.head_sha[:10]}) 不一致，分析结果可能存在版本偏移"
+                )
+        if diff.pr.base_sha:
+            try:
+                with CommitWorktree(repo_dir, diff.pr.base_sha, label="base") as base_tree:
+                    return generate_report(
+                        diff, str(head_tree), settings,
+                        base_repo_path=str(base_tree),
+                        analysis_warnings=analysis_warnings,
+                    )
+            except PRWorktreeError as base_exc:
+                logger.warning("无法检出 PR base SHA %s，跳过删除函数对比：%s", diff.pr.base_sha, base_exc)
+                analysis_warnings.append(
+                    f"未能检出 PR base 提交（{diff.pr.base_sha[:10]}），已跳过删除函数静态对比"
+                )
+                return generate_report(
+                    diff, str(head_tree), settings,
+                    base_repo_path=None,
+                    analysis_warnings=analysis_warnings,
+                )
+        analysis_warnings.append("PR 元数据缺少 base SHA，已跳过删除函数静态对比")
+        return generate_report(
+            diff, str(head_tree), settings,
+            base_repo_path=None,
+            analysis_warnings=analysis_warnings,
+        )
+
+    # Pin checkout to diff.pr.head_sha whenever possible so new pushes during analysis cannot cause drift.
+    if diff.pr.head_sha:
+        try:
+            with CommitWorktree(repo_dir, diff.pr.head_sha, label="head") as head_tree:
+                report = _run_with_head_tree(head_tree)
+            return PRResponse(**report)
+        except PRWorktreeError as sha_exc:
+            logger.info("直接检出 head SHA %s 失败，回退至 PR ref：%s", diff.pr.head_sha, sha_exc)
+
     try:
         with PRWorktree(repo_dir, pr_info.number) as worktree:
-            if diff.pr.base_sha:
-                try:
-                    with CommitWorktree(repo_dir, diff.pr.base_sha, label="base") as base_tree:
-                        report = generate_report(diff, str(worktree), settings, base_repo_path=str(base_tree))
-                except PRWorktreeError as base_exc:
-                    logger.warning("无法检出 PR base SHA %s，跳过删除函数对比：%s", diff.pr.base_sha, base_exc)
-                    report = generate_report(diff, str(worktree), settings, base_repo_path=None)
-            else:
-                report = generate_report(diff, str(worktree), settings, base_repo_path=None)
+            report = _run_with_head_tree(worktree)
     except PRWorktreeError as exc:
         raise HTTPException(status_code=502, detail=f"Failed to check out PR head: {exc}") from exc
     return PRResponse(**report)

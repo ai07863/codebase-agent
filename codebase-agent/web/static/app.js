@@ -573,26 +573,33 @@ function pageViewer(dir) {
   const nextStart = dir < 0
     ? Math.max(1, viewerState.firstLine - step)
     : Math.min(viewerState.totalLines, viewerState.firstLine + step);
-  openViewer(viewerState.path, nextStart, 0, viewerState.repo);
+  openViewer(viewerState.path, nextStart, 0, viewerState.repo, viewerState.ref || '');
 }
 
-async function openViewer(path, start, end, repoOverride) {
+async function openViewer(path, start, end, repoOverride, ref) {
   const repo = repoOverride || activeRepo;
   if (!repo) { showToast('请先选择仓库'); return; }
+  const cleanRef = (ref && /^[0-9a-fA-F]{7,40}$/.test(String(ref))) ? String(ref) : '';
   const overlay = document.getElementById('viewer');
   const body = document.getElementById('viewerBody');
   const searchInput = document.getElementById('viewerSearch');
   if (searchInput) searchInput.value = '';
-  document.getElementById('viewerPath').textContent = `${repo} / ${path}` + (start && String(start) !== '1' ? ':' + start : '');
+  const baseTitle = `${repo} / ${path}` + (start && String(start) !== '1' ? ':' + start : '');
+  document.getElementById('viewerPath').textContent = cleanRef ? `${baseTitle} @ ${cleanRef.slice(0, 8)}` : baseTitle;
   body.innerHTML = '<div style="padding:14px;color:var(--muted)">加载源码中...</div>';
   overlay.classList.add('open');
   try {
     const qs = new URLSearchParams({ path: path, start: start || 1 });
     if (end) qs.set('end', end);
+    if (cleanRef) qs.set('ref', cleanRef);
     const data = await apiGet(`/repos/${encodeURIComponent(repo)}/file?` + qs.toString());
+    if (cleanRef && data.ref_fallback) {
+      document.getElementById('viewerPath').textContent = `${baseTitle}（原提交 ${cleanRef.slice(0, 8)} 不在浅克隆中，已显示当前工作树）`;
+    }
     viewerState = {
       repo: repo,
       path: path,
+      ref: cleanRef,
       start: Math.max(1, parseInt(data.start, 10) || 1),
       end: parseInt(data.end, 10) || 0,
       firstLine: Math.max(1, parseInt(data.first_line, 10) || 1),
@@ -639,11 +646,21 @@ async function openIndexStatus(repoName) {
       sp.textContent = text;
       badges.appendChild(sp);
     };
-    addBadge(m.stale ? '索引已过期' : '索引最新', m.stale ? 'badge-warn' : 'badge-ok');
-    addBadge(m.cached ? '磁盘缓存有效' : '尚无完整缓存', m.cached ? 'badge-primary' : 'badge');
-    addBadge(m.in_memory ? '内存已加载' : '按需冷加载', m.in_memory ? 'badge-ok' : 'badge');
+    addBadge(m.published ? '已发布快照生效中' : '尚未发布索引快照', m.published ? 'badge-ok' : 'badge-warn');
+    addBadge(m.stale ? '索引待刷新' : '与源码一致', m.stale ? 'badge-warn' : 'badge-ok');
+    if (m.has_parse_errors) addBadge('存在解析失败文件（下次刷新自动重试）', 'badge-danger');
+    if (m.is_empty_repo) addBadge('合法空仓库', 'badge');
+    addBadge(m.in_memory ? '内存已加载' : '按需冷加载', m.in_memory ? 'badge-primary' : 'badge');
     if (m.is_local) addBadge('本地目录挂载', 'badge-primary');
     body.appendChild(badges);
+
+    if (m.last_build_status === 'failed' && m.last_build_error) {
+      const errBanner = document.createElement('div');
+      errBanner.style.cssText = 'margin-top:10px;padding:10px 12px;border-radius:8px;background:rgba(251,113,133,0.14);border:1px solid rgba(251,113,133,0.45);font-size:12.5px;color:var(--danger)';
+      const when = m.last_build_at ? `（${new Date(m.last_build_at).toLocaleString()}）` : '';
+      errBanner.textContent = `⚠ 最近一次索引构建失败${when}：${m.last_build_error}` + (m.published ? '。当前问答仍安全运行在上一份已发布快照上。' : '');
+      body.appendChild(errBanner);
+    }
 
     const grid = document.createElement('div');
     grid.className = 'kpi-grid';
@@ -673,9 +690,11 @@ async function openIndexStatus(repoName) {
     infoCard.style.marginTop = '12px';
     const scope = m.scope || {};
     const rows = [
-      ['当前 Commit SHA', m.commit_sha || '（非 Git 目录）'],
-      ['已索引 Commit SHA', m.indexed_commit_sha || '—'],
-      ['最近索引时间', m.indexed_at ? new Date(m.indexed_at).toLocaleString() : '—'],
+      ['问答当前生效快照', m.active_snapshot_id ? `${m.active_snapshot_id}（集合 ${m.active_collection || '—'}）` : '（未发布）'],
+      ['问答生效源码版本', m.active_commit_sha || m.indexed_commit_sha || '—'],
+      ['磁盘当前 Commit SHA', m.commit_sha || '（非 Git 目录）'],
+      ['快照发布时间', (m.published_at || m.indexed_at) ? new Date(m.published_at || m.indexed_at).toLocaleString() : '—'],
+      ['解析状态', m.parse_status || '—'],
       ['Embedding 模型', m.embedding_model || '—'],
       ['子目录范围', scope.subdir || '整个仓库'],
       ['限定语言', (scope.languages || []).length ? scope.languages.join(', ') : '自动识别全部'],
@@ -1158,8 +1177,10 @@ function addCitations(bubble, repo, citations, commitSha) {
   citations.forEach(c => {
     const item = document.createElement('div');
     item.className = 'citation-item';
-    item.title = '点击打开源码定位到对应行号';
-    item.onclick = () => openViewer(c.file_path, c.start_line || 1, c.end_line || 0, repo);
+    const citeRef = c.commit_sha || commitSha || '';
+    const shortRef = citeRef && /^[0-9a-fA-F]{7,40}$/.test(citeRef) ? citeRef.slice(0, 8) : '';
+    item.title = shortRef ? `点击查看该回答依据的源码版本（@ ${shortRef}）` : '点击打开源码定位到对应行号';
+    item.onclick = () => openViewer(c.file_path, c.start_line || 1, c.end_line || 0, repo, citeRef);
 
     const head = document.createElement('div');
     head.className = 'citation-head';
@@ -1168,7 +1189,7 @@ function addCitations(bubble, repo, citations, commitSha) {
     const loc = document.createElement('span');
     loc.className = 'citation-loc';
     const range = c.end_line ? `L${c.start_line}-L${c.end_line}` : `L${c.start_line || 1}`;
-    loc.textContent = `${c.file_path} : ${range}`;
+    loc.textContent = shortRef ? `${c.file_path} : ${range} @ ${shortRef}` : `${c.file_path} : ${range}`;
     head.append(fn, loc);
     item.appendChild(head);
 
@@ -1468,7 +1489,9 @@ async function askQuestion(paneId) {
       const warn = document.createElement('div');
       warn.style.cssText = 'margin-top:8px;padding:6px 10px;border-radius:6px;font-size:12px;background:rgba(251,113,133,0.16);border:1px solid rgba(251,113,133,0.45);color:var(--danger)';
       warn.textContent = streamStatus === 'partial'
-        ? `⚠ 连接中断，以上回答不完整，未计入后续多轮上下文${streamError ? '（' + streamError + '）' : ''}`
+        ? (streamError && streamError.includes('finish_reason=length')
+          ? `⚠ 回答达到模型输出上限被截断，未计入后续多轮上下文或缓存（${streamError}）`
+          : `⚠ 连接中断或输出未完成，以上回答不完整，未计入后续多轮上下文${streamError ? '（' + streamError + '）' : ''}`)
         : `⚠ 模型调用失败${streamError ? '（' + streamError + '）' : ''}，以上为降级检索结果，未计入多轮上下文`;
       bubble.appendChild(warn);
     }
@@ -1620,10 +1643,16 @@ async function analyzePR() {
     `;
     dash.appendChild(kpis);
 
-    // ===== Section 1: Static Facts (Files + Sensitive / Unparsed pills) =====
+    // ===== Section 1: Static Facts (Files + Sensitive / Unparsed pills + Completeness Warnings) =====
     const filesCard = document.createElement('div');
     filesCard.className = 'card';
     filesCard.innerHTML = '<div class="pr-section-tag">一、静态事实（Static Facts）</div><div class="card-head"><h2>变更文件明细</h2></div>';
+    if (Array.isArray(data.analysis_warnings) && data.analysis_warnings.length) {
+      const warnBox = document.createElement('div');
+      warnBox.style.cssText = 'margin-bottom:10px;padding:8px 10px;border-radius:7px;background:rgba(255,217,61,0.12);border:1px solid rgba(255,217,61,0.4);font-size:12.5px;color:var(--yellow)';
+      warnBox.textContent = '⚠ 分析完整性提示：' + data.analysis_warnings.join('；');
+      filesCard.appendChild(warnBox);
+    }
     if ((data.sensitive_files || []).length || (data.unparsed_files || []).length) {
       const pills = document.createElement('div');
       pills.className = 'pr-pill-row';

@@ -1,9 +1,49 @@
 import hashlib
+import re
 from dataclasses import dataclass
 import chromadb
 from chromadb.config import Settings as ChromaSettings
 from code_parser.ast_parser import CodeNode
 from embedding.embedder import Embedder
+
+
+_COL_SAFE_RE = re.compile(r"[^A-Za-z0-9_-]+")
+
+
+def make_collection_name(repo_name: str, snapshot_id: str | None = None) -> str:
+    """Build a Chroma-compliant collection name (3..63 chars, alphanumeric ends)."""
+    if not snapshot_id:
+        return f"code_nodes_{repo_name}"
+    slug = _COL_SAFE_RE.sub("_", repo_name).strip("_-") or "repo"
+    snap = _COL_SAFE_RE.sub("", snapshot_id)[:12] or "snap"
+    max_slug = 63 - len("code_nodes_") - 2 - len(snap)
+    slug = slug[:max(1, max_slug)].rstrip("_-") or "repo"
+    return f"code_nodes_{slug}_v{snap}"
+
+
+def delete_collection_quietly(persist_dir: str, collection_name: str) -> None:
+    if not collection_name:
+        return
+    try:
+        _get_client(persist_dir).delete_collection(collection_name)
+    except Exception:
+        pass
+
+
+def list_repo_collections(persist_dir: str, repo_name: str) -> list[str]:
+    """List default and versioned Chroma collections associated with a repository."""
+    legacy = make_collection_name(repo_name)
+    slug = _COL_SAFE_RE.sub("_", repo_name).strip("_-") or "repo"
+    prefix = f"code_nodes_{slug[:36]}_v"
+    found: list[str] = []
+    try:
+        for col in _get_client(persist_dir).list_collections():
+            name = col if isinstance(col, str) else getattr(col, "name", "")
+            if name == legacy or name.startswith(prefix):
+                found.append(name)
+    except Exception:
+        pass
+    return found
 
 
 _EMBED_MAX_CHARS = 2000
@@ -67,13 +107,22 @@ def _get_client(persist_dir: str):
 
 
 class VectorStore:
-    def __init__(self, repo_name: str = "default", persist_dir: str = "./data/chroma"):
+    def __init__(self, repo_name: str = "default", persist_dir: str = "./data/chroma",
+                 collection_name: str | None = None):
         self.client = _get_client(persist_dir)
+        self._persist_dir = persist_dir
+        self._repo_name = repo_name
+        self.collection_name = collection_name or make_collection_name(repo_name)
         self.collection = self.client.get_or_create_collection(
-            name=f"code_nodes_{repo_name}",
+            name=self.collection_name,
             metadata={"hnsw:space": "cosine"},
         )
-        self._repo_name = repo_name
+
+    def drop(self) -> None:
+        try:
+            self.client.delete_collection(self.collection_name)
+        except Exception:
+            pass
 
     def add(self, nodes: list[CodeNode], embedder: Embedder):
         """Chunk long nodes; incrementally embed only new/changed chunks and prune stale IDs."""

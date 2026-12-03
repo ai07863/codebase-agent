@@ -38,7 +38,7 @@ def hybrid_search(
 ) -> list:
     pool_k = max(k * 2, 10)
     ast_hits = ast_index.search_by_name(query)[:pool_k]
-    vec_hits = vector_store.search(query, embedder, pool_k)
+    vec_hits = vector_store.search(query, embedder, pool_k) if vector_store is not None else []
     bm25_hits = ast_index.bm25.search(query, pool_k)
     rank_lists = [ast_hits, vec_hits, bm25_hits]
 

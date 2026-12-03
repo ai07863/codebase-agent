@@ -1,7 +1,8 @@
 import re
+from collections import Counter
 from pathlib import Path
 from code_parser.ast_parser import CodeNode, parse_repo, _detect_language, _LANG_CONFIG
-from code_parser.relationship import find_callers_for_node
+from code_parser.relationship import build_call_index
 from analysis.pr_diff import ChangedFile, PRDiff
 
 
@@ -92,16 +93,27 @@ def _find_changed_functions(files: list[ChangedFile], nodes: list[CodeNode]) -> 
     return list(dict.fromkeys(n.name for n in _find_changed_nodes(files, nodes)))
 
 
+def _qualified_name(node: CodeNode) -> str:
+    parent = (getattr(node, "parent_class", "") or "").strip()
+    return f"{parent}.{node.name}" if parent else node.name
+
+
+def _symbol_identity(node: CodeNode) -> tuple[str, str]:
+    return (_norm(node.file_path), _qualified_name(node))
+
+
 def _find_deleted_nodes(files: list[ChangedFile], head_nodes: list[CodeNode],
                         base_nodes: list[CodeNode]) -> list[CodeNode]:
     touched_files = {_norm(f.path) for f in files}
-    head_keys = {(_norm(n.file_path), n.name) for n in head_nodes if n.type not in ("doc", "module")}
+    head_keys = {_symbol_identity(n) for n in head_nodes if n.type not in ("doc", "module")}
     deleted: list[CodeNode] = []
+    seen: set[tuple[str, str]] = set()
     for bn in base_nodes:
         if bn.type in ("doc", "module"):
             continue
-        norm_path = _norm(bn.file_path)
-        if norm_path in touched_files and (norm_path, bn.name) not in head_keys:
+        ident = _symbol_identity(bn)
+        if ident[0] in touched_files and ident not in head_keys and ident not in seen:
+            seen.add(ident)
             deleted.append(bn)
     return deleted
 
@@ -157,7 +169,9 @@ def _calculate_risk(changed_functions: list[str], impacted: dict,
     return score_map[level], reasons
 
 
-def analyze_impact(diff: PRDiff, repo_path: str, base_repo_path: str | None = None) -> dict:
+def analyze_impact(diff: PRDiff, repo_path: str, base_repo_path: str | None = None,
+                   analysis_warnings: list[str] | None = None) -> dict:
+    warnings = list(analysis_warnings or [])
     nodes = parse_repo(repo_path)
     changed_nodes = _find_changed_nodes(diff.files, nodes)
 
@@ -166,29 +180,72 @@ def analyze_impact(diff: PRDiff, repo_path: str, base_repo_path: str | None = No
         try:
             base_nodes = parse_repo(base_repo_path)
             deleted_nodes = _find_deleted_nodes(diff.files, nodes, base_nodes)
-        except Exception:
+        except Exception as exc:
             deleted_nodes = []
+            warnings.append(f"解析 base 提交失败，已跳过删除函数静态对比：{exc}")
 
-    all_changed_nodes = changed_nodes + deleted_nodes
-    changed_functions = list(dict.fromkeys(n.name for n in all_changed_nodes))
+    # Deduplicate by (file_path, qualified_name) so same-named symbols across files stay distinct.
+    dedup_changed: list[tuple[CodeNode, bool]] = []
+    seen_ident: set[tuple[str, str]] = set()
+    for n in changed_nodes:
+        ident = _symbol_identity(n)
+        if ident not in seen_ident:
+            seen_ident.add(ident)
+            dedup_changed.append((n, False))
+    for n in deleted_nodes:
+        ident = _symbol_identity(n)
+        if ident not in seen_ident:
+            seen_ident.add(ident)
+            dedup_changed.append((n, True))
 
+    short_name_counts = Counter(n.name for n, _ in dedup_changed)
+    qual_counts = Counter(_qualified_name(n) for n, _ in dedup_changed)
+
+    def _display_key(node: CodeNode) -> str:
+        qual = _qualified_name(node)
+        norm_p = _norm(node.file_path)
+        if short_name_counts[node.name] > 1 or qual_counts[qual] > 1:
+            return f"{qual} ({norm_p})"
+        return qual
+
+    call_index = build_call_index(nodes)
+
+    changed_functions: list[str] = []
+    deleted_functions: list[str] = []
+    changed_symbols: list[dict] = []
     impacted: dict[str, list[str]] = {}
-    for target in all_changed_nodes:
-        caller_nodes = find_callers_for_node(nodes, target)
-        caller_labels = [
-            f"{c.name} ({c.file_path})" if c.file_path != target.file_path else c.name
-            for c in caller_nodes
-        ]
-        existing = impacted.setdefault(target.name, [])
-        for label in caller_labels:
-            if label not in existing:
-                existing.append(label)
-
     changed_by_file: dict[str, list[str]] = {}
-    for n in all_changed_nodes:
-        lst = changed_by_file.setdefault(_norm(n.file_path), [])
-        if n.name not in lst:
-            lst.append(n.name)
+
+    for target, is_deleted in dedup_changed:
+        key = _display_key(target)
+        qual = _qualified_name(target)
+        norm_p = _norm(target.file_path)
+        changed_functions.append(key)
+        if is_deleted:
+            deleted_functions.append(key)
+        changed_symbols.append({
+            "node_id": target.node_id,
+            "file_path": norm_p,
+            "name": target.name,
+            "qualified_name": qual,
+            "display_name": key,
+            "deleted": is_deleted,
+        })
+
+        caller_nodes = call_index.find_callers(target)
+        caller_labels: list[str] = []
+        seen_labels: set[str] = set()
+        for c in caller_nodes:
+            c_qual = _qualified_name(c)
+            label = f"{c_qual} ({_norm(c.file_path)})" if _norm(c.file_path) != norm_p else c_qual
+            if label not in seen_labels:
+                seen_labels.add(label)
+                caller_labels.append(label)
+        impacted[key] = caller_labels
+
+        lst = changed_by_file.setdefault(norm_p, [])
+        if qual not in lst:
+            lst.append(qual)
 
     sensitive_files: list[str] = []
     unparsed_files: list[str] = []
@@ -227,11 +284,13 @@ def analyze_impact(diff: PRDiff, repo_path: str, base_repo_path: str | None = No
         "total_additions": sum(f.additions for f in diff.files),
         "total_deletions": sum(f.deletions for f in diff.files),
         "changed_functions": changed_functions,
-        "deleted_functions": [n.name for n in deleted_nodes],
+        "changed_symbols": changed_symbols,
+        "deleted_functions": deleted_functions,
         "impacted_callers": impacted,
         "file_breakdown": file_breakdown,
         "sensitive_files": sensitive_files,
         "unparsed_files": unparsed_files,
+        "analysis_warnings": warnings,
         "risk_reasons": risk_reasons,
         "risk_score": risk_score,
     }

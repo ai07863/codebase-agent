@@ -111,7 +111,8 @@ def _llm_summary(impact: dict, diff: PRDiff, settings) -> str:
 
 
 def format_report(diff: PRDiff, impact: dict, summary: str = "",
-                  diff_stats: dict | None = None) -> dict:
+                  diff_stats: dict | None = None,
+                  analysis_warnings: list[str] | None = None) -> dict:
     if diff_stats is None:
         _, diff_stats = _build_diff_excerpt_with_stats(diff)
     base_sha = getattr(diff.pr, "base_sha", "") or ""
@@ -119,6 +120,7 @@ def format_report(diff: PRDiff, impact: dict, summary: str = "",
     sensitive_files = impact.get("sensitive_files") or []
     unparsed_files = impact.get("unparsed_files") or []
     risk_reasons = impact.get("risk_reasons") or []
+    warnings = list(dict.fromkeys(list(impact.get("analysis_warnings") or []) + list(analysis_warnings or [])))
 
     sections = []
     sections.append(f"# PR #{diff.pr.number}：{diff.pr.title}")
@@ -142,6 +144,11 @@ def format_report(diff: PRDiff, impact: dict, summary: str = "",
         sections.append(f"- 敏感配置/脚本：`{'`、`'.join(sensitive_files[:8])}`")
     if unparsed_files:
         sections.append(f"- 未静态解析文件：{len(unparsed_files)} 个（`{'`、`'.join(unparsed_files[:6])}`）")
+    if warnings:
+        sections.append("")
+        sections.append("### 分析完整性提示")
+        for w in warnings:
+            sections.append(f"- ⚠️ {w}")
     sections.append("")
 
     sections.append("### 变更文件")
@@ -202,6 +209,7 @@ def format_report(diff: PRDiff, impact: dict, summary: str = "",
         "risk_reasons": risk_reasons,
         "sensitive_files": sensitive_files,
         "unparsed_files": unparsed_files,
+        "analysis_warnings": warnings,
         "diff_truncated": bool(diff_stats.get("diff_truncated")),
         "diff_coverage_pct": diff_stats.get("diff_coverage_pct", 1.0),
         "diff_omitted_files": diff_stats.get("diff_omitted_files", []),
@@ -218,8 +226,12 @@ def format_report(diff: PRDiff, impact: dict, summary: str = "",
     }
 
 
-def generate_report(diff: PRDiff, repo_path: str, settings=None, base_repo_path: str | None = None) -> dict:
-    impact = analyze_impact(diff, repo_path, base_repo_path=base_repo_path)
+def generate_report(diff: PRDiff, repo_path: str, settings=None,
+                    base_repo_path: str | None = None,
+                    analysis_warnings: list[str] | None = None) -> dict:
+    impact = analyze_impact(
+        diff, repo_path, base_repo_path=base_repo_path, analysis_warnings=analysis_warnings,
+    )
     _, diff_stats = _build_diff_excerpt_with_stats(diff)
     summary = _llm_summary(impact, diff, settings) if settings is not None else ""
-    return format_report(diff, impact, summary, diff_stats=diff_stats)
+    return format_report(diff, impact, summary, diff_stats=diff_stats, analysis_warnings=analysis_warnings)

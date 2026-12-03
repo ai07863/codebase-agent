@@ -225,9 +225,41 @@ class ConversationStore:
         conversation["messages"] = [dict(m) for m in msgs]
         return conversation
 
-    def add_message(self, conv_id: str, role: str, content: str) -> int:
+    def belongs_to(self, conv_id: str, workspace_id: str) -> bool:
+        with self._conn() as con:
+            row = con.execute(
+                "SELECT 1 FROM conversations WHERE id = ? AND workspace_id = ?",
+                (conv_id, workspace_id),
+            ).fetchone()
+        return row is not None
+
+    def trace_belongs_to(self, trace_id: int, workspace_id: str) -> bool:
+        with self._conn() as con:
+            row = con.execute(
+                "SELECT 1 FROM query_traces WHERE id = ? AND workspace_id = ?",
+                (trace_id, workspace_id),
+            ).fetchone()
+        return row is not None
+
+    def has_other_workspace_conversations(self, repo: str, workspace_id: str) -> bool:
+        with self._conn() as con:
+            row = con.execute(
+                "SELECT 1 FROM conversations WHERE repo = ? AND workspace_id != ? LIMIT 1",
+                (repo, workspace_id),
+            ).fetchone()
+        return row is not None
+
+    def add_message(self, conv_id: str, role: str, content: str,
+                    workspace_id: str | None = None) -> int:
         now = _now()
         with self._conn() as con:
+            if workspace_id is not None:
+                owned = con.execute(
+                    "SELECT 1 FROM conversations WHERE id = ? AND workspace_id = ?",
+                    (conv_id, workspace_id),
+                ).fetchone()
+                if not owned:
+                    raise PermissionError(f"Conversation '{conv_id}' does not belong to workspace '{workspace_id}'")
             cur = con.execute(
                 "INSERT INTO messages (conversation_id, role, content, created_at) VALUES (?,?,?,?)",
                 (conv_id, role, content, now),
@@ -242,16 +274,17 @@ class ConversationStore:
             ).fetchone()
         return int(row["n"])
 
-    def delete(self, conv_id: str, workspace_id: str | None = None) -> None:
+    def delete(self, conv_id: str, workspace_id: str | None = None) -> bool:
         with self._conn() as con:
             if workspace_id is not None:
                 owned = con.execute(
                     "SELECT 1 FROM conversations WHERE id = ? AND workspace_id = ?", (conv_id, workspace_id)
                 ).fetchone()
                 if not owned:
-                    return
+                    return False
             con.execute("DELETE FROM messages WHERE conversation_id = ?", (conv_id,))
-            con.execute("DELETE FROM conversations WHERE id = ?", (conv_id,))
+            cur = con.execute("DELETE FROM conversations WHERE id = ?", (conv_id,))
+            return cur.rowcount > 0
 
     def delete_by_repo(self, repo: str, workspace_id: str | None = None) -> list[str]:
         with self._conn() as con:

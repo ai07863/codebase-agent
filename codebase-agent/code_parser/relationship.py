@@ -1,4 +1,5 @@
 from collections import Counter, defaultdict
+from dataclasses import dataclass, field
 from pathlib import Path
 from code_parser.ast_parser import CodeNode
 
@@ -58,22 +59,93 @@ def resolve_call_targets(caller: CodeNode, call_name: str,
     return candidates
 
 
-def find_callers_for_node(nodes: list[CodeNode], target: CodeNode) -> list[CodeNode]:
-    """Find nodes that call a specific target node after scope/import disambiguation."""
-    by_name: dict[str, list[CodeNode]] = defaultdict(list)
-    for n in nodes:
-        by_name[n.name].append(n)
-    if target.node_id not in {n.node_id for n in by_name[target.name]}:
-        by_name[target.name].append(target)
+@dataclass
+class CallIndex:
+    """Precomputed forward & reverse call graph for O(1) caller lookups and fast deleted-symbol checks."""
+    by_id: dict[str, CodeNode] = field(default_factory=dict)
+    by_name: dict[str, list[CodeNode]] = field(default_factory=dict)
+    forward: dict[str, list[str]] = field(default_factory=dict)
+    reverse: dict[str, list[CodeNode]] = field(default_factory=dict)
+    nodes_calling_name: dict[str, list[CodeNode]] = field(default_factory=dict)
 
-    callers: list[CodeNode] = []
+    def find_callers(self, target: CodeNode) -> list[CodeNode]:
+        if target.node_id in self.by_id:
+            return list(self.reverse.get(target.node_id, []))
+        # Deleted/external symbol: inspect only nodes whose call list mentions target.name.
+        candidates = self.nodes_calling_name.get(target.name)
+        if not candidates:
+            return []
+        augmented_list = list(self.by_name.get(target.name, []))
+        if all(n.node_id != target.node_id for n in augmented_list):
+            augmented_list.append(target)
+        local_by_name = {target.name: augmented_list}
+        callers: list[CodeNode] = []
+        for node in candidates:
+            if node.node_id == target.node_id:
+                continue
+            resolved = resolve_call_targets(node, target.name, local_by_name, strict=True)
+            if any(r.node_id == target.node_id for r in resolved):
+                callers.append(node)
+        return callers
+
+    def find_callers_by_name(self, symbol: str) -> list[CodeNode]:
+        targets = self.by_name.get(symbol, [])
+        if not targets:
+            return list(self.nodes_calling_name.get(symbol, []))
+        seen: set[str] = set()
+        out: list[CodeNode] = []
+        for t in targets:
+            for c in self.reverse.get(t.node_id, []):
+                if c.node_id not in seen:
+                    seen.add(c.node_id)
+                    out.append(c)
+        return out
+
+
+def build_call_index(nodes: list[CodeNode]) -> CallIndex:
+    """Build forward, reverse, and call-name inverted indexes in a single pass."""
+    by_id: dict[str, CodeNode] = {}
+    by_name: dict[str, list[CodeNode]] = defaultdict(list)
+    nodes_calling_name: dict[str, list[CodeNode]] = defaultdict(list)
+    for n in nodes:
+        by_id[n.node_id] = n
+        by_name[n.name].append(n)
+        for call in set(n.calls):
+            nodes_calling_name[call].append(n)
+
+    forward: dict[str, list[str]] = {}
+    reverse: dict[str, list[CodeNode]] = defaultdict(list)
+    reverse_seen: dict[str, set[str]] = defaultdict(set)
+
     for node in nodes:
-        if node.node_id == target.node_id or target.name not in node.calls:
-            continue
-        resolved = resolve_call_targets(node, target.name, by_name, strict=True)
-        if any(r.node_id == target.node_id for r in resolved):
-            callers.append(node)
-    return callers
+        callees = forward.setdefault(node.node_id, [])
+        callees_seen: set[str] = set(callees)
+        for call in node.calls:
+            for target in resolve_call_targets(node, call, by_name, strict=True):
+                if target.node_id == node.node_id:
+                    continue
+                if target.node_id not in callees_seen:
+                    callees_seen.add(target.node_id)
+                    callees.append(target.node_id)
+                if node.node_id not in reverse_seen[target.node_id]:
+                    reverse_seen[target.node_id].add(node.node_id)
+                    reverse[target.node_id].append(node)
+
+    return CallIndex(
+        by_id=by_id,
+        by_name=dict(by_name),
+        forward=forward,
+        reverse=dict(reverse),
+        nodes_calling_name=dict(nodes_calling_name),
+    )
+
+
+def find_callers_for_node(nodes: list[CodeNode], target: CodeNode,
+                          call_index: CallIndex | None = None) -> list[CodeNode]:
+    """Find nodes that call a specific target node after scope/import disambiguation."""
+    if call_index is not None:
+        return call_index.find_callers(target)
+    return build_call_index(nodes).find_callers(target)
 
 
 def build_project_map(nodes: list[CodeNode], max_files: int = 60) -> str:
@@ -87,17 +159,7 @@ def build_project_map(nodes: list[CodeNode], max_files: int = 60) -> str:
 
 def build_call_graph(nodes: list[CodeNode]) -> dict[str, list[str]]:
     """Build a call graph keyed by unique node_id to avoid merging same-named functions across files."""
-    by_name: dict[str, list[CodeNode]] = defaultdict(list)
-    for n in nodes:
-        by_name[n.name].append(n)
-    graph: dict[str, list[str]] = {}
-    for node in nodes:
-        callees = graph.setdefault(node.node_id, [])
-        for call in node.calls:
-            for target in resolve_call_targets(node, call, by_name, strict=True):
-                if target.node_id != node.node_id and target.node_id not in callees:
-                    callees.append(target.node_id)
-    return graph
+    return build_call_index(nodes).forward
 
 
 def find_callers(nodes: list[CodeNode], target_name: str) -> list[str]:
@@ -135,8 +197,9 @@ def _short_desc(node: CodeNode) -> str:
     return (node.signature or "").strip()[:120]
 
 
-def graph_data(nodes: list[CodeNode], max_nodes: int = 400, max_edges: int = 800) -> dict:
-    graph = build_call_graph(nodes)
+def graph_data(nodes: list[CodeNode], max_nodes: int = 400, max_edges: int = 800,
+               call_graph: dict[str, list[str]] | None = None) -> dict:
+    graph = call_graph if call_graph is not None else build_call_graph(nodes)
     node_by_id: dict[str, CodeNode] = {n.node_id: n for n in nodes}
     name_counts = Counter(n.name for n in nodes)
 

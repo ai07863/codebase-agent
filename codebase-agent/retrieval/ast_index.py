@@ -1,6 +1,7 @@
 import re
 from collections import defaultdict
 from code_parser.ast_parser import CodeNode
+from code_parser.relationship import CallIndex, build_call_index
 from retrieval.vector_store import SearchResult
 from retrieval.bm25_index import BM25Index
 
@@ -43,7 +44,7 @@ def _query_candidates(query: str) -> list[str]:
 
 
 class ASTIndex:
-    def __init__(self, nodes: list[CodeNode]):
+    def __init__(self, nodes: list[CodeNode], call_index: CallIndex | None = None):
         self.nodes: list[CodeNode] = list(nodes)
         self.by_name: dict[str, list[CodeNode]] = defaultdict(list)
         self.by_file: dict[str, list[CodeNode]] = defaultdict(list)
@@ -51,6 +52,13 @@ class ASTIndex:
             self.by_name[node.name].append(node)
             self.by_file[node.file_path].append(node)
         self.bm25 = BM25Index(self.nodes)
+        self._call_index: CallIndex | None = call_index
+
+    @property
+    def call_index(self) -> CallIndex:
+        if self._call_index is None:
+            self._call_index = build_call_index(self.nodes)
+        return self._call_index
 
     def lookup(self, name: str) -> list[CodeNode]:
         return self.by_name.get(name, [])
