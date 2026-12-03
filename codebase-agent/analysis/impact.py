@@ -105,6 +105,14 @@ def _symbol_identity(node: CodeNode) -> tuple[str, str]:
 def _find_deleted_nodes(files: list[ChangedFile], head_nodes: list[CodeNode],
                         base_nodes: list[CodeNode]) -> list[CodeNode]:
     touched_files = {_norm(f.path) for f in files}
+    rename_map: dict[str, str] = {}
+    for f in files:
+        prev = getattr(f, "previous_path", None)
+        if prev:
+            norm_prev = _norm(prev)
+            touched_files.add(norm_prev)
+            rename_map[norm_prev] = _norm(f.path)
+
     head_keys = {_symbol_identity(n) for n in head_nodes if n.type not in ("doc", "module")}
     deleted: list[CodeNode] = []
     seen: set[tuple[str, str]] = set()
@@ -112,7 +120,11 @@ def _find_deleted_nodes(files: list[ChangedFile], head_nodes: list[CodeNode],
         if bn.type in ("doc", "module"):
             continue
         ident = _symbol_identity(bn)
-        if ident[0] in touched_files and ident not in head_keys and ident not in seen:
+        if ident[0] not in touched_files:
+            continue
+        # For renamed files, check whether the symbol still exists at the new path.
+        target_path = rename_map.get(ident[0], ident[0])
+        if (target_path, ident[1]) not in head_keys and ident not in seen:
             seen.add(ident)
             deleted.append(bn)
     return deleted

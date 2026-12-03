@@ -1,0 +1,358 @@
+{
+  "gateway_url": "http://127.0.0.1:8090/v1",
+  "gateway_health": {
+    "providers": [
+      {
+        "name": "openai"
+      },
+      {
+        "name": "chatgpt",
+        "subscription": true
+      }
+    ],
+    "status": "ok"
+  },
+  "gateway_models_count": 29,
+  "model": "deepseek-v4.1-flash",
+  "target_repo": "D:\\study_ai\\llm-gateway",
+  "target_head_sha": "35e89a868bdf4e487cb512b80c3796eb8c7226c2",
+  "transport": "real_local_uvicorn_tcp",
+  "local_server_url": "http://127.0.0.1:63321",
+  "indexing_benchmark": {
+    "clone_ms": 2218,
+    "embedder_warmup_ms": 18021,
+    "embedding_model": "BAAI/bge-small-zh-v1.5",
+    "cold_build": {
+      "elapsed_ms": 25663,
+      "files_total": 90,
+      "files_parsed": 89,
+      "failed_files": 1,
+      "nodes_count": 601,
+      "embedded_chunks": 816,
+      "reused_chunks": 0,
+      "snapshot_id": "d6cbc24f9688"
+    },
+    "noop_refresh": {
+      "elapsed_ms": 1369,
+      "embedded_chunks": 0,
+      "reused_chunks": 816,
+      "speedup_vs_cold": 18.75,
+      "stale": true
+    },
+    "single_file_delta_refresh": {
+      "elapsed_ms": 1282,
+      "reused_files": 88,
+      "reparsed_files": 2,
+      "embedded_chunks": 1,
+      "reused_chunks": 816,
+      "speedup_vs_cold": 20.02,
+      "commit_sha": "f4bed0afcd"
+    },
+    "active_chroma_collections_after_3_builds": 1
+  },
+  "restart_consistency_check": {
+    "manifest_failure_http_status": 500,
+    "recovered_snapshot_matches_v2": true,
+    "recovered_commit_matches_v2": true,
+    "v2_symbol_found_in_ast": true,
+    "v2_symbol_found_in_vector": true,
+    "unpublished_v3_leaked_into_ast": false,
+    "chroma_collections_count": 1
+  },
+  "cache_replay_check": {
+    "trace_id": 6,
+    "trace_cached_is_true": true,
+    "answer_matches": true,
+    "citations_match": true,
+    "commit_sha_matches": true,
+    "snapshot_id_matches": true,
+    "replay_elapsed_ms": 27
+  },
+  "live_qa_runs": [
+    {
+      "id": "sync_exact",
+      "mode": "POST_SYNC",
+      "kind": "Exact/Routing",
+      "http_status": 200,
+      "trace_id": 1,
+      "elapsed_ms": 14009,
+      "answer_chars": 2698,
+      "answer_preview": "## 结论先说  仓库里**没有**名为 `HandleChatCompletions` 的函数。`/v1/chat/completions` 的请求处理入口在 **`internal/api/chat.go`** 的 `registerChat` 中——它用闭包注册了 `POST /chat/completions` 路由。路由挂载发生在 **`inter",
+      "citations_valid": 10,
+      "citations_total": 10,
+      "commit_sha": "35e89a868b",
+      "snapshot_id": "978822f7e946",
+      "evidence": {
+        "expect_abstain": false,
+        "search_hit": true,
+        "citation_valid_rate": 1.0,
+        "citation_relevant": true,
+        "answer_facts_passed": true,
+        "matched_expected_files": [
+          "internal/api/chat.go",
+          "internal/api/router.go"
+        ],
+        "matched_expected_symbols": [
+          "registerchat",
+          "newrouter"
+        ],
+        "missing_fact_groups": []
+      }
+    },
+    {
+      "id": "stream_detail",
+      "mode": "POST_STREAM",
+      "kind": "Streaming+Tools",
+      "http_status": 200,
+      "trace_id": 2,
+      "first_event_ms": 2235,
+      "ttft_ms": 2235,
+      "stream_generation_ms": 17325,
+      "elapsed_ms": 19560,
+      "chunk_count": 1842,
+      "stream_status": "completed",
+      "finish_reason": "stop",
+      "tool_events": [
+        "正在读取 internal/proxy/stream_router.go...",
+        "正在补充检索：STREAM_FIRST_FRAME_TIMEOUT...",
+        "正在读取 internal/proxy/stream_router.go...",
+        "正在补充检索：streamBreaker..."
+      ],
+      "answer_chars": 4588,
+      "answer_preview": "I'll dig into the streaming router and related config/breaker code.## 结论概览  流式首帧超时与故障转移都集中在 `internal/proxy/stream_router.go`，配合 `internal/proxy/stream_breaker.go` 的熔断器；超时阈值本身由 `in",
+      "citations_valid": 10,
+      "citations_total": 10,
+      "commit_sha": "35e89a868b",
+      "snapshot_id": "978822f7e946",
+      "evidence": {
+        "expect_abstain": false,
+        "search_hit": true,
+        "citation_valid_rate": 1.0,
+        "citation_relevant": true,
+        "answer_facts_passed": true,
+        "matched_expected_files": [
+          "internal/proxy/stream_router.go",
+          "internal/proxy/stream_breaker.go"
+        ],
+        "matched_expected_symbols": [
+          "streamfirstframetimeout",
+          "stream_router",
+          "streambreaker"
+        ],
+        "missing_fact_groups": []
+      }
+    },
+    {
+      "id": "stream_cache_layer",
+      "mode": "POST_STREAM",
+      "kind": "Cache+Metrics",
+      "http_status": 200,
+      "trace_id": 3,
+      "first_event_ms": 2782,
+      "ttft_ms": 2782,
+      "stream_generation_ms": 37104,
+      "elapsed_ms": 39886,
+      "chunk_count": 1567,
+      "stream_status": "completed",
+      "finish_reason": "stop",
+      "tool_events": [
+        "正在补充检索：CacheHitLayer...",
+        "正在补充检索：coalesced...",
+        "正在读取 internal/api/flight.go...",
+        "正在读取 internal/metrics/metrics.go...",
+        "正在读取 internal/api/chat.go...",
+        "正在读取 internal/cache/exact.go...",
+        "正在读取 internal/cache/semantic.go..."
+      ],
+      "answer_chars": 4219,
+      "answer_preview": "I'll dig into the cache, flight, chat handler, and metrics code to trace the exact flow.Now let me read the chat handler flow where all three layers meet.整体上，缓存分为“跨时间的响应复用”和“同一时刻的并",
+      "citations_valid": 10,
+      "citations_total": 10,
+      "commit_sha": "35e89a868b",
+      "snapshot_id": "978822f7e946",
+      "evidence": {
+        "expect_abstain": false,
+        "search_hit": true,
+        "citation_valid_rate": 1.0,
+        "citation_relevant": true,
+        "answer_facts_passed": true,
+        "matched_expected_files": [
+          "internal/api/chat.go",
+          "internal/api/flight.go",
+          "internal/cache/exact.go",
+          "internal/metrics/metrics.go"
+        ],
+        "matched_expected_symbols": [
+          "cachehit",
+          "coalesced",
+          "exact",
+          "semantic"
+        ],
+        "missing_fact_groups": []
+      }
+    },
+    {
+      "id": "sync_overview",
+      "mode": "POST_SYNC",
+      "kind": "Overview",
+      "http_status": 200,
+      "trace_id": 4,
+      "elapsed_ms": 18394,
+      "answer_chars": 4557,
+      "answer_preview": "## 一、核心模块划分  | 层 | 目录 / 文件 | 职责 | |---|---|---| | 入口 | `cmd/server/main.go` | 装配依赖并启动 HTTP 服务（调用 `api.NewRouter`） | | API 层 | `internal/api/` | Gin handler + 中间件 + 内嵌看板。`router.go`",
+      "citations_valid": 10,
+      "citations_total": 10,
+      "commit_sha": "35e89a868b",
+      "snapshot_id": "978822f7e946",
+      "evidence": {
+        "expect_abstain": false,
+        "search_hit": true,
+        "citation_valid_rate": 1.0,
+        "citation_relevant": true,
+        "answer_facts_passed": true,
+        "matched_expected_files": [
+          "readme.md",
+          "internal/api/router.go"
+        ],
+        "matched_expected_symbols": [
+          "main",
+          "newrouter"
+        ],
+        "missing_fact_groups": []
+      }
+    },
+    {
+      "id": "sync_unanswerable",
+      "mode": "POST_SYNC",
+      "kind": "Abstention",
+      "http_status": 200,
+      "trace_id": 5,
+      "elapsed_ms": 11450,
+      "answer_chars": 1192,
+      "answer_preview": "## 结论：这两个组件在当前仓库中都不存在  我在提供的项目结构、README 和源码摘录里都没有找到 `GrpcBidirectionalProxy`，也没有任何 gRPC 相关的实现或 Kubernetes Operator / 控制器代码。  ### 关于 `GrpcBidirectionalProxy`  - 在全仓搜索 `GrpcBidirecti",
+      "citations_valid": 10,
+      "citations_total": 10,
+      "commit_sha": "35e89a868b",
+      "snapshot_id": "978822f7e946",
+      "evidence": {
+        "expect_abstain": true,
+        "search_hit": null,
+        "citation_valid_rate": 1.0,
+        "citation_relevant": null,
+        "answer_facts_passed": true,
+        "abstained_correctly": true,
+        "hallucinated_path": false,
+        "matched_expected_files": [],
+        "matched_expected_symbols": [],
+        "missing_fact_groups": []
+      }
+    },
+    {
+      "id": "sync_exact_cache_hit",
+      "mode": "POST_SYNC_CACHED",
+      "kind": "CacheHit",
+      "http_status": 200,
+      "trace_id": 6,
+      "trace_cached": true,
+      "elapsed_ms": 27,
+      "answer_chars": 2698,
+      "citations_valid": 10,
+      "citations_total": 10,
+      "commit_sha": "35e89a868b",
+      "snapshot_id": "978822f7e946"
+    }
+  ],
+  "concurrent_stream_refresh": {
+    "stream_http_status": 200,
+    "stream_status": "completed",
+    "stream_ttft_ms": 2279,
+    "stream_elapsed_ms": 36068,
+    "stream_answer_chars": 10953,
+    "bg_refresh_http_status": 200,
+    "bg_refresh_elapsed_ms": 2006,
+    "bg_refresh_finished_offset_ms": 4434,
+    "stream_last_chunk_offset_ms": 35557,
+    "refresh_published_while_stream_still_generating": true,
+    "chunks_received_after_refresh_published": 4151,
+    "chars_received_after_refresh_published": 10871,
+    "stream_stayed_on_old_snapshot": true,
+    "post_refresh_switched_to_new_snapshot": true,
+    "remaining_chroma_collections_after_reclaim": 1
+  },
+  "real_pr_review": {
+    "commit_range": "d4b86dc1..35e89a86",
+    "title": "feat(dashboard): show cache hit layers and benchmark cold bursts",
+    "elapsed_ms": 3320,
+    "risk_score": "medium",
+    "risk_reasons": [
+      "涉及 7 个函数及 9 处下游调用"
+    ],
+    "stats": {
+      "files_changed": 6,
+      "additions": 219,
+      "deletions": 15,
+      "functions_affected": 7
+    },
+    "sensitive_files": [],
+    "unparsed_files": [
+      "README.md",
+      "internal/api/web/index.html"
+    ],
+    "summary_chars": 770,
+    "summary_preview": "1) 核心改动是 `metrics.Snapshot` 新增 `cache_hits_by_layer` 字段，默认把 `exact`/`semantic`/`coalesced` 初始化为 0，再从 `gateway_cache_hits_total` 的 label 累加计数；前端看板据此展示“本次启动以来”的三层命中次数，并配套新增 `TestHealthReportsCacheHitsSinceStartup` 验证清零与累加。2) 同时新增 `BenchmarkCh"
+  },
+  "agent_metrics_summary": {
+    "days": 1,
+    "queries": 7,
+    "cached": 1,
+    "llm_errors": 0,
+    "fallbacks": 0,
+    "cost_total": 0,
+    "success_rate": 1.0,
+    "cache_rate": 0.143,
+    "latency_p50_ms": 17605,
+    "latency_p95_ms": 39109,
+    "avg_context_chars": 11513,
+    "routes": {
+      "exact": 3,
+      "semantic": 4
+    },
+    "feedback_up": 0,
+    "feedback_down": 0,
+    "feedback_good_rate": null,
+    "budget_usd": 0.0,
+    "budget_used_pct": null
+  },
+  "llm_gateway_usage_delta": {
+    "records_added": 19,
+    "month_cost_before": 126.79579,
+    "month_cost_after": 127.22146,
+    "delta_cost_usd": 0.42567,
+    "month_saved_after": 0.025712,
+    "delta_prompt_tokens": 125111,
+    "delta_completion_tokens": 23561,
+    "delta_cache_hits": 1,
+    "providers_used": [
+      "cache",
+      "openai"
+    ]
+  },
+  "gate_summary": {
+    "all_passed": true,
+    "passed_count": 10,
+    "total_count": 10,
+    "failed_checks": [],
+    "checks": {
+      "noop_refresh_zero_embeddings": true,
+      "single_file_delta_incremental": true,
+      "publish_failure_restart_reads_old_version": true,
+      "streaming_true_ttft_below_total": true,
+      "concurrent_refresh_published_mid_stream": true,
+      "cache_hit_verified_in_trace_and_citations_match": true,
+      "citation_git_validity_100pct": true,
+      "expected_evidence_and_facts_passed": true,
+      "unanswerable_abstained_correctly": true,
+      "real_pr_review_completed": true
+    }
+  }
+}

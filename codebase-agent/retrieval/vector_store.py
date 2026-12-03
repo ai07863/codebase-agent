@@ -117,6 +117,7 @@ class VectorStore:
             name=self.collection_name,
             metadata={"hnsw:space": "cosine"},
         )
+        self.last_add_stats: dict[str, int] = {"total_chunks": 0, "reused_chunks": 0, "embedded_chunks": 0}
 
     def drop(self) -> None:
         try:
@@ -124,8 +125,33 @@ class VectorStore:
         except Exception:
             pass
 
-    def add(self, nodes: list[CodeNode], embedder: Embedder):
-        """Chunk long nodes; incrementally embed only new/changed chunks and prune stale IDs."""
+    def _collect_reusable_vectors(self, reuse_from: "VectorStore | None",
+                                  ids: list[str], hashes: dict[str, str]) -> dict[str, list]:
+        if reuse_from is None or reuse_from.collection_name == self.collection_name or not ids:
+            return {}
+        reusable: dict[str, list] = {}
+        for id_batch in _batched(ids, _CHROMA_BATCH_SIZE):
+            try:
+                prev = reuse_from.collection.get(ids=id_batch, include=["metadatas", "embeddings"])
+            except Exception:
+                return reusable
+            prev_ids = prev.get("ids") or []
+            metas = prev.get("metadatas") or []
+            embs = prev.get("embeddings")
+            if embs is None:
+                continue
+            for i, prev_id in enumerate(prev_ids):
+                if i >= len(metas) or i >= len(embs):
+                    continue
+                meta = metas[i] or {}
+                emb = embs[i]
+                if emb is not None and meta.get("hash") == hashes.get(prev_id):
+                    reusable[prev_id] = emb.tolist() if hasattr(emb, "tolist") else list(emb)
+        return reusable
+
+    def add(self, nodes: list[CodeNode], embedder: Embedder,
+            reuse_from: "VectorStore | None" = None):
+        """Chunk long nodes; reuse unchanged chunk vectors from previous snapshot and embed only deltas."""
         model_name = getattr(embedder, "model_name", "")
         entries = []  # (chunk_id, node, chunk_text)
         for node in nodes:
@@ -143,17 +169,46 @@ class VectorStore:
                 meta = metas[i] if i < len(metas) else {}
                 existing_hash[existing_id] = (meta or {}).get("hash")
 
-        to_embed = [entry for entry in entries if existing_hash.get(entry[0]) != hashes[entry[0]]]
+        missing_in_self = [entry for entry in entries if existing_hash.get(entry[0]) != hashes[entry[0]]]
+        already_in_self = len(entries) - len(missing_in_self)
+
+        reusable_vecs = self._collect_reusable_vectors(
+            reuse_from, [entry[0] for entry in missing_in_self], hashes,
+        )
+        to_copy = [entry for entry in missing_in_self if entry[0] in reusable_vecs]
+        to_embed = [entry for entry in missing_in_self if entry[0] not in reusable_vecs]
+
+        def _meta_for(entry):
+            return {
+                "type": entry[1].type,
+                "name": entry[1].name,
+                "file_path": entry[1].file_path,
+                "start_line": entry[1].start_line,
+                "end_line": entry[1].end_line,
+                "node_id": entry[1].node_id,
+                "hash": hashes[entry[0]],
+            }
+
+        for batch in _batched(to_copy, _EMBED_BATCH_SIZE):
+            self.collection.upsert(
+                ids=[entry[0] for entry in batch],
+                embeddings=[reusable_vecs[entry[0]] for entry in batch],
+                metadatas=[_meta_for(entry) for entry in batch],
+            )
+
         for batch in _batched(to_embed, _EMBED_BATCH_SIZE):
             vectors = embedder.encode([entry[2] for entry in batch])
             self.collection.upsert(
                 ids=[entry[0] for entry in batch],
                 embeddings=vectors,
-                metadatas=[{"type": entry[1].type, "name": entry[1].name,
-                            "file_path": entry[1].file_path, "start_line": entry[1].start_line,
-                            "end_line": entry[1].end_line, "node_id": entry[1].node_id,
-                            "hash": hashes[entry[0]]} for entry in batch],
+                metadatas=[_meta_for(entry) for entry in batch],
             )
+
+        self.last_add_stats = {
+            "total_chunks": len(entries),
+            "reused_chunks": already_in_self + len(to_copy),
+            "embedded_chunks": len(to_embed),
+        }
 
         keep = set(ids)
         try:

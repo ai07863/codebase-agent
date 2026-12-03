@@ -5,6 +5,7 @@ class AnalyzeRequest(BaseModel):
     repo_url: str = ""
     branch: str | None = None
     refresh: bool = False
+    force: bool = False
     local_path: str | None = None
     subdir: str | None = None
     exclude_patterns: list[str] | None = None

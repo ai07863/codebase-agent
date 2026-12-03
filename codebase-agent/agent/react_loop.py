@@ -75,6 +75,7 @@ _MAX_CONTEXT_CHARS = 24_000
 _MAX_HISTORY_CHARS = 8_000
 _MAX_TOOL_ROUNDS = 3
 _MAX_TOOLS_PER_ROUND = 4
+_DSML_LEAK_RE = re.compile(r"<\s*[｜|]\s*DSML\s*[｜|]", re.IGNORECASE)
 
 # Cache key versioning: bump _CACHE_SCHEMA on layout changes and _PROMPT_VERSION
 # whenever _SYSTEM_PROMPT (or the message layout) changes, so old answers are not reused.
@@ -128,13 +129,44 @@ def _expand_followup_query(query: str, history: list[dict] | None) -> str:
     return f"{query} {' '.join(hints)}"
 
 
+_GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+
+
+def _read_git_file_lines(repo_path: str, file_path: str, commit_sha: str | None) -> list[str] | None:
+    sha = (commit_sha or "").strip()
+    if not sha or not _GIT_SHA_RE.fullmatch(sha):
+        return None
+    rel = (file_path or "").replace("\\", "/").strip()
+    if not rel or rel.startswith("/") or ".." in Path(rel).parts or ":" in rel:
+        return None
+    rel = rel.lstrip("./")
+    try:
+        res = subprocess.run(
+            ["git", "-C", repo_path, "show", f"{sha}:{rel}"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
+        )
+        if res.returncode == 0:
+            return res.stdout.splitlines()
+    except Exception:
+        pass
+    return None
+
+
 def _read_snippet(repo_path: str, file_path: str, start_line: int, end_line: int,
-                  max_lines: int = _MAX_SNIPPET_LINES) -> str:
+                  max_lines: int = _MAX_SNIPPET_LINES,
+                  commit_sha: str | None = None,
+                  node_body: str | None = None) -> str:
+    start = max(1, int(start_line or 1))
+    end = min(max(start, int(end_line or start)), start + max_lines - 1)
+    git_lines = _read_git_file_lines(repo_path, file_path, commit_sha)
+    if git_lines is not None:
+        return "\n".join(git_lines[start - 1 : end])
+    if node_body:
+        return "\n".join(node_body.splitlines()[:max_lines])
     full = Path(repo_path) / file_path
     if not full.exists():
         return ""
-    end = min(end_line, start_line + max_lines - 1)
-    return read_file_tool(str(full), start_line, end)
+    return read_file_tool(str(full), start, end)
 
 
 def _retrieve(query: str, vector_store: VectorStore, ast_index: ASTIndex,
@@ -142,7 +174,7 @@ def _retrieve(query: str, vector_store: VectorStore, ast_index: ASTIndex,
               overview: bool = False) -> list[SearchResult]:
     if route == "exact":
         results = ast_index.search_by_name(_choose_identifier(query, ast_index))
-        if results:
+        if results and float(getattr(results[0], "score", 0.0)) >= 2.0:
             return results[:k]
     if overview:
         return diversify(hybrid_search(query, vector_store, ast_index, embedder, k * 3), k)
@@ -169,18 +201,25 @@ def _relation_hint(result: SearchResult, ast_index: ASTIndex | None) -> str:
 
 def _build_context(results: list[SearchResult], repo_path: str, project_map: str = "",
                    ast_index: ASTIndex | None = None,
-                   max_chars: int = _MAX_CONTEXT_CHARS) -> str:
+                   max_chars: int = _MAX_CONTEXT_CHARS,
+                   commit_sha: str | None = None) -> str:
     sections = []
     budget = max_chars
     if project_map:
         sec = f"## Project structure\n{project_map}"
         sections.append(sec)
         budget -= len(sec)
+    node_by_id = {n.node_id: n for n in ast_index.nodes} if ast_index is not None else {}
     blocks = []
     for r in results:
         if budget <= 200:
             break
-        code = _read_snippet(repo_path, r.file_path, r.start_line, r.end_line)
+        snap_node = node_by_id.get(r.node_id)
+        code = _read_snippet(
+            repo_path, r.file_path, r.start_line, r.end_line,
+            commit_sha=commit_sha,
+            node_body=(snap_node.body if snap_node and snap_node.body else None),
+        )
         if not code:
             continue
         lang = _fence_lang(r.file_path)
@@ -304,8 +343,25 @@ _AGENT_TOOLS = [
 ]
 
 
+def _merge_citations(initial: list[dict], tool_cites: list[dict], limit: int = 10) -> list[dict]:
+    """Combine tool-verified citations (prioritized) with initial retrieval citations without duplicates."""
+    merged: list[dict] = []
+    seen: set[tuple[str, int, int]] = set()
+    for c in list(tool_cites) + list(initial):
+        key = (str(c.get("file_path") or ""), int(c.get("start_line") or 0), int(c.get("end_line") or 0))
+        if not key[0] or key in seen:
+            continue
+        seen.add(key)
+        merged.append(c)
+        if len(merged) >= limit:
+            break
+    return merged
+
+
 def _execute_tool(name: str, raw_args: str, repo_path: str,
-                  vector_store: VectorStore, ast_index: ASTIndex, embedder: Embedder) -> str:
+                  vector_store: VectorStore, ast_index: ASTIndex, embedder: Embedder,
+                  commit_sha: str | None = None,
+                  tool_citations: list[dict] | None = None) -> str:
     try:
         args = json.loads(raw_args or "{}")
     except ValueError:
@@ -318,21 +374,75 @@ def _execute_tool(name: str, raw_args: str, repo_path: str,
         hits = hybrid_search(q, vector_store, ast_index, embedder, k=5)
         if not hits:
             return "No matches found."
+        node_by_id = {n.node_id: n for n in ast_index.nodes}
         lines = []
-        for h in hits:
-            snippet = _read_snippet(repo_path, h.file_path, h.start_line, h.end_line, max_lines=30)
+        for idx_h, h in enumerate(hits):
+            snap_node = node_by_id.get(h.node_id)
+            snippet = _read_snippet(
+                repo_path, h.file_path, h.start_line, h.end_line, max_lines=30,
+                commit_sha=commit_sha,
+                node_body=(snap_node.body if snap_node and snap_node.body else None),
+            )
             lines.append(f"### {h.file_path}:{h.start_line} — {h.name}\n{snippet[:1000]}")
+            if tool_citations is not None and idx_h < 3 and snippet.strip():
+                tool_citations.append({
+                    "name": h.name,
+                    "file_path": h.file_path,
+                    "start_line": h.start_line,
+                    "end_line": h.end_line,
+                    "score": round(float(h.score), 4),
+                    "commit_sha": commit_sha or "",
+                    "snippet": snippet[:400],
+                    "source": "tool:search_code",
+                })
         return "\n\n".join(lines)[:4000]
 
     if name == "read_file":
         rel = str(args.get("file_path") or "").strip()
         start = max(1, int(args.get("start_line") or 1))
         end = max(start, min(start + 119, int(args.get("end_line") or (start + 99))))
+        norm_rel = rel.replace("\\", "/").lstrip("./")
+        git_lines = _read_git_file_lines(repo_path, rel, commit_sha)
+        if git_lines is not None:
+            total = len(git_lines)
+            eff_start = min(start, max(1, total))
+            eff_end = min(end, total)
+            content = "\n".join(git_lines[eff_start - 1 : eff_end])[:4000]
+            if tool_citations is not None and content.strip() and total >= eff_start >= 1:
+                tool_citations.append({
+                    "name": Path(norm_rel).name,
+                    "file_path": norm_rel,
+                    "start_line": eff_start,
+                    "end_line": max(eff_start, eff_end),
+                    "score": 1.0,
+                    "commit_sha": commit_sha or "",
+                    "snippet": content[:400],
+                    "source": "tool:read_file",
+                })
+            return content
         try:
             target = resolve_repo_file(Path(repo_path), rel)
         except Exception as exc:
             return f"Cannot read file: {exc}"
-        return read_file_tool(str(target), start, end)[:4000]
+        content = read_file_tool(str(target), start, end)[:4000]
+        if tool_citations is not None and content.strip():
+            try:
+                total = len(target.read_text(encoding="utf-8", errors="replace").splitlines())
+            except OSError:
+                total = end
+            eff_start = min(start, max(1, total))
+            eff_end = min(end, max(eff_start, total))
+            tool_citations.append({
+                "name": Path(norm_rel).name,
+                "file_path": norm_rel,
+                "start_line": eff_start,
+                "end_line": eff_end,
+                "score": 1.0,
+                "commit_sha": commit_sha or "",
+                "snippet": content[:400],
+                "source": "tool:read_file",
+            })
+        return content
 
     if name == "find_callers":
         symbol = str(args.get("symbol") or "").strip()
@@ -386,13 +496,53 @@ def _chat(client: OpenAI, model: str, messages: list[dict],
     raise last
 
 
+def _has_raw_tool_markup(text: str) -> bool:
+    return bool(text and _DSML_LEAK_RE.search(text))
+
+
+def _strip_raw_tool_markup(text: str) -> str:
+    if not text:
+        return ""
+    m = _DSML_LEAK_RE.search(text)
+    return text[: m.start()].strip() if m else text
+
+
+def _build_synthesis_messages(base_messages: list[dict], tool_notes: list[tuple[str, str]]) -> list[dict]:
+    """Flatten gathered tool outputs into a plain user prompt so final synthesis never triggers DSML/empty tool loops."""
+    if not tool_notes:
+        return list(base_messages)
+    sections = []
+    budget = 14_000
+    for desc, output in tool_notes:
+        snippet = (output or "").strip()[:3000]
+        block = f"### Tool result: {desc}\n{snippet}"
+        if budget - len(block) < 200 and sections:
+            break
+        sections.append(block)
+        budget -= len(block) + 2
+    synth = list(base_messages)
+    synth.append({
+        "role": "user",
+        "content": (
+            "Additional code evidence gathered via tools:\n\n"
+            + "\n\n".join(sections)
+            + "\n\nYou now have enough context. Do NOT invoke any tools or emit XML/DSML tool markup. "
+              "Write the complete, accurate final answer directly."
+        ),
+    })
+    return synth
+
+
 def _run_react_chat(client: OpenAI, model: str, messages: list[dict],
                     repo_path: str, vector_store: VectorStore, ast_index: ASTIndex,
                     embedder: Embedder, timeout: float = 60, retries: int = 2,
                     enable_tools: bool = True,
-                    meta: dict | None = None) -> tuple[str, int, int, int]:
+                    meta: dict | None = None,
+                    commit_sha: str | None = None) -> tuple[str, int, int, int]:
     """Run up to _MAX_TOOL_ROUNDS of tool-assisted chat; returns (answer, prompt_tok, comp_tok, tool_calls)."""
     working = list(messages)
+    tool_notes: list[tuple[str, str]] = []
+    tool_citations: list[dict] = []
     total_prompt = 0
     total_comp = 0
     tool_count = 0
@@ -400,7 +550,12 @@ def _run_react_chat(client: OpenAI, model: str, messages: list[dict],
 
     for round_idx in range(_MAX_TOOL_ROUNDS):
         use_tools = tools if round_idx < _MAX_TOOL_ROUNDS - 1 else None
-        response = _chat(client, model, working, timeout=timeout, retries=retries, tools=use_tools)
+        req_messages = (
+            _build_synthesis_messages(messages, tool_notes)
+            if (use_tools is None and tool_notes)
+            else working
+        )
+        response = _chat(client, model, req_messages, timeout=timeout, retries=retries, tools=use_tools)
         usage = getattr(response, "usage", None)
         if usage is not None:
             total_prompt += int(getattr(usage, "prompt_tokens", 0) or 0)
@@ -413,7 +568,26 @@ def _run_react_chat(client: OpenAI, model: str, messages: list[dict],
         msg = choice.message
         tool_calls = getattr(msg, "tool_calls", None) or []
         if not tool_calls or not use_tools:
-            return (msg.content or ""), total_prompt, total_comp, tool_count
+            content = (msg.content or "").strip()
+            # Fallback synthesis if model returned empty text or leaked raw DSML tags after tool rounds.
+            if (not content or _has_raw_tool_markup(content)) and tool_notes and req_messages is working:
+                synth_resp = _chat(
+                    client, model, _build_synthesis_messages(messages, tool_notes),
+                    timeout=timeout, retries=retries, tools=None,
+                )
+                s_usage = getattr(synth_resp, "usage", None)
+                if s_usage is not None:
+                    total_prompt += int(getattr(s_usage, "prompt_tokens", 0) or 0)
+                    total_comp += int(getattr(s_usage, "completion_tokens", 0) or 0)
+                s_choice = synth_resp.choices[0]
+                if meta is not None:
+                    meta["finish_reason"] = getattr(s_choice, "finish_reason", None)
+                content = _strip_raw_tool_markup((s_choice.message.content or "").strip())
+            else:
+                content = _strip_raw_tool_markup(content)
+            if meta is not None and tool_citations:
+                meta["tool_citations"] = tool_citations
+            return content, total_prompt, total_comp, tool_count
 
         working.append({
             "role": "assistant",
@@ -440,7 +614,10 @@ def _run_react_chat(client: OpenAI, model: str, messages: list[dict],
             output = _execute_tool(
                 tc.function.name, tc.function.arguments,
                 repo_path, vector_store, ast_index, embedder,
+                commit_sha=commit_sha,
+                tool_citations=tool_citations,
             )
+            tool_notes.append((f"{tc.function.name}({tc.function.arguments})", output))
             working.append({
                 "role": "tool",
                 "tool_call_id": tc.id,
@@ -575,10 +752,17 @@ def _estimate_messages_tokens(messages: list[dict]) -> int:
     return sum(len(str(m.get("content") or "")) for m in messages) // 4
 
 
-def _build_citations(results: list[SearchResult], repo_path: str, commit_sha: str) -> list[dict]:
+def _build_citations(results: list[SearchResult], repo_path: str, commit_sha: str,
+                     ast_index: ASTIndex | None = None) -> list[dict]:
+    node_by_id = {n.node_id: n for n in ast_index.nodes} if ast_index is not None else {}
     citations: list[dict] = []
     for r in results:
-        snippet = _read_snippet(repo_path, r.file_path, r.start_line, r.end_line, max_lines=6)
+        snap_node = node_by_id.get(r.node_id)
+        snippet = _read_snippet(
+            repo_path, r.file_path, r.start_line, r.end_line, max_lines=6,
+            commit_sha=commit_sha,
+            node_body=(snap_node.body if snap_node and snap_node.body else None),
+        )
         citations.append({
             "name": r.name,
             "file_path": r.file_path,
@@ -604,10 +788,10 @@ def _prepare_query(query: str, repo_path: str, vector_store: VectorStore,
     k = 10 if overview else 5
     results = _retrieve(retrieval_query, vector_store, ast_index, embedder, route, k=k, overview=overview)
     project_map = build_project_map(ast_index.nodes)
-    context = _build_context(results, repo_path, project_map, ast_index=ast_index)
-    messages = _build_messages(query, context, overview, history, recall)
     eff_commit = commit_sha if commit_sha else _repo_revision(repo_path)
-    citations = _build_citations(results, repo_path, eff_commit)
+    context = _build_context(results, repo_path, project_map, ast_index=ast_index, commit_sha=eff_commit)
+    messages = _build_messages(query, context, overview, history, recall)
+    citations = _build_citations(results, repo_path, eff_commit, ast_index=ast_index)
     logger.info(
         "QA repo=%s route=%s hits=%s context_chars=%d",
         repo_name,
@@ -698,9 +882,10 @@ def process_query(query: str, repo_path: str, vector_store: VectorStore,
                 repo_path, vector_store, ast_index, embedder,
                 timeout=settings.llm_timeout, retries=settings.llm_retries,
                 meta=chat_meta,
+                commit_sha=trace.get("commit_sha") or commit_sha,
             )
         except TypeError:
-            # Compatibility with unit test doubles that omit the optional meta kwarg.
+            # Compatibility with unit test doubles that omit the optional meta/commit_sha kwargs.
             answer, prompt_tokens, completion_tokens, _tool_calls = _run_react_chat(
                 client, effective_model, messages,
                 repo_path, vector_store, ast_index, embedder,
@@ -709,6 +894,8 @@ def process_query(query: str, repo_path: str, vector_store: VectorStore,
         finish_reason = chat_meta.get("finish_reason")
         if finish_reason:
             trace["finish_reason"] = finish_reason
+        if chat_meta.get("tool_citations"):
+            trace["citations"] = _merge_citations(trace.get("citations") or [], chat_meta["tool_citations"])
         if finish_reason == "length":
             degraded = True
             status = "partial"
@@ -719,6 +906,11 @@ def process_query(query: str, repo_path: str, vector_store: VectorStore,
             status = "partial" if answer else "failed"
             trace["llm_ok"] = False
             trace["llm_error"] = "ContentFiltered(finish_reason=content_filter)"
+        elif not (answer or "").strip():
+            degraded = True
+            status = "failed"
+            trace["llm_ok"] = False
+            trace["llm_error"] = "EmptyModelResponse"
         else:
             trace["llm_ok"] = True
     except Exception as exc:
@@ -840,6 +1032,8 @@ def stream_query_events(query: str, repo_path: str, vector_store: VectorStore,
     last_finish_reason: str | None = None
     tool_count = 0
     working = list(messages)
+    tool_notes: list[tuple[str, str]] = []
+    tool_citations: list[dict] = []
     tools = _AGENT_TOOLS if enable_tools else None
 
     def _is_cancelled() -> bool:
@@ -852,12 +1046,18 @@ def stream_query_events(query: str, repo_path: str, vector_store: VectorStore,
                 degraded = True
                 break
             use_tools = tools if round_idx < _MAX_TOOL_ROUNDS - 1 else None
+            req_messages = (
+                _build_synthesis_messages(messages, tool_notes)
+                if (use_tools is None and tool_notes)
+                else working
+            )
             stream = _create_stream_completion(
-                client, effective_model, working, timeout=settings.llm_timeout, tools=use_tools
+                client, effective_model, req_messages, timeout=settings.llm_timeout, tools=use_tools
             )
             round_text: list[str] = []
             tc_acc: dict[int, dict] = {}
             round_finish_reason: str | None = None
+            dsml_leaked = False
 
             try:
                 for event in stream:
@@ -878,6 +1078,11 @@ def stream_query_events(query: str, repo_path: str, vector_store: VectorStore,
                     piece = getattr(delta, "content", None)
                     if piece:
                         round_text.append(piece)
+                        joined = "".join(round_text)
+                        if _has_raw_tool_markup(joined):
+                            dsml_leaked = True
+                            _close_stream_quietly(stream)
+                            break
                         chunks.append(piece)
                         yield {"type": "chunk", "content": piece}
 
@@ -899,7 +1104,7 @@ def stream_query_events(query: str, repo_path: str, vector_store: VectorStore,
                             if getattr(fn, "arguments", None):
                                 entry["function"]["arguments"] += fn.arguments
             finally:
-                if status == "cancelled":
+                if status == "cancelled" or dsml_leaked:
                     _close_stream_quietly(stream)
 
             if round_finish_reason:
@@ -913,6 +1118,33 @@ def stream_query_events(query: str, repo_path: str, vector_store: VectorStore,
                 if tc_acc[i]["function"]["name"]
             ]
             if not ordered_tcs or not use_tools or round_finish_reason == "length":
+                # If a model leaked DSML or returned empty after gathering tool notes, run clean flattened synthesis.
+                if (dsml_leaked or not "".join(chunks).strip()) and tool_notes and req_messages is working:
+                    synth_stream = _create_stream_completion(
+                        client, effective_model, _build_synthesis_messages(messages, tool_notes),
+                        timeout=settings.llm_timeout, tools=None,
+                    )
+                    try:
+                        for ev2 in synth_stream:
+                            if _is_cancelled():
+                                status = "cancelled"
+                                degraded = True
+                                _close_stream_quietly(synth_stream)
+                                break
+                            ch2 = getattr(ev2, "choices", None) or []
+                            if not ch2:
+                                continue
+                            fr2 = getattr(ch2[0], "finish_reason", None)
+                            if fr2:
+                                last_finish_reason = str(fr2)
+                            d2 = getattr(ch2[0], "delta", None)
+                            p2 = getattr(d2, "content", None) if d2 is not None else None
+                            if p2 and not _has_raw_tool_markup(p2):
+                                chunks.append(p2)
+                                yield {"type": "chunk", "content": p2}
+                    finally:
+                        if status == "cancelled":
+                            _close_stream_quietly(synth_stream)
                 break
 
             for pos, tc in enumerate(ordered_tcs):
@@ -943,7 +1175,10 @@ def stream_query_events(query: str, repo_path: str, vector_store: VectorStore,
                 yield {"type": "status", "message": _format_tool_status(fn_name, fn_args)}
                 output = _execute_tool(
                     fn_name, fn_args, repo_path, vector_store, ast_index, embedder,
+                    commit_sha=trace.get("commit_sha") or commit_sha,
+                    tool_citations=tool_citations,
                 )
+                tool_notes.append((f"{fn_name}({fn_args})", output))
                 working.append({
                     "role": "tool",
                     "tool_call_id": tc["id"],
@@ -971,6 +1206,12 @@ def stream_query_events(query: str, repo_path: str, vector_store: VectorStore,
             trace["llm_ok"] = False
             trace["llm_error"] = "ContentFiltered(finish_reason=content_filter)"
             trace["tool_calls"] = tool_count
+        elif not "".join(chunks).strip():
+            degraded = True
+            status = "failed"
+            trace["llm_ok"] = False
+            trace["llm_error"] = "EmptyModelResponse"
+            trace["tool_calls"] = tool_count
         else:
             trace["llm_ok"] = True
             trace["tool_calls"] = tool_count
@@ -990,6 +1231,8 @@ def stream_query_events(query: str, repo_path: str, vector_store: VectorStore,
             chunks.append(fb)
             yield {"type": "chunk", "content": fb}
     finally:
+        if tool_citations:
+            trace["citations"] = _merge_citations(trace.get("citations") or [], tool_citations)
         trace["status"] = status
         trace["llm_latency_ms"] = int((time.perf_counter() - started) * 1000)
 

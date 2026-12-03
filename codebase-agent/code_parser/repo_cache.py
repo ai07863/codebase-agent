@@ -17,10 +17,10 @@ from code_parser.ast_parser import (
 )
 
 
-_CACHE_VERSION = 5
+_CACHE_VERSION = 6
 
 
-def _atomic_write_json(path: Path, payload: dict) -> None:
+def _atomic_write_json(path: Path, payload: dict | list) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     try:
@@ -111,15 +111,89 @@ def _build_state_file(root: Path, cache_dir: str | Path) -> Path:
     return Path(cache_dir) / f"build-state-{key}.json"
 
 
+def _branch_file(root: Path, cache_dir: str | Path) -> Path:
+    key = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:16]
+    return Path(cache_dir) / f"branch-{key}.json"
+
+
+def _snapshot_nodes_file(root: Path, cache_dir: str | Path, snapshot_id: str) -> Path:
+    key = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:16]
+    safe_snap = "".join(ch for ch in (snapshot_id or "") if ch.isalnum() or ch in ("_", "-"))[:24] or "snap"
+    return Path(cache_dir) / f"snap-{key}-{safe_snap}.json"
+
+
+def save_repo_branch(root: str | Path, cache_dir: str | Path, branch: str, *, strict: bool = False) -> None:
+    path = _branch_file(Path(root), cache_dir)
+    try:
+        _atomic_write_json(path, {"branch": (branch or "").strip()})
+    except OSError:
+        if strict:
+            raise
+
+
+def load_repo_branch(root: str | Path, cache_dir: str | Path) -> str:
+    path = _branch_file(Path(root), cache_dir)
+    if path.exists():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return str(raw.get("branch") or "").strip()
+        except (OSError, ValueError, TypeError):
+            pass
+    return ""
+
+
+def save_snapshot_nodes(root: str | Path, cache_dir: str | Path, snapshot_id: str,
+                        nodes: list[CodeNode]) -> str:
+    """Atomically persist immutable AST nodes for a published snapshot; raises on I/O failure."""
+    path = _snapshot_nodes_file(Path(root), cache_dir, snapshot_id)
+    _atomic_write_json(path, {
+        "version": _CACHE_VERSION,
+        "snapshot_id": snapshot_id,
+        "nodes": [asdict(n) for n in nodes],
+    })
+    return path.name
+
+
+def load_snapshot_nodes(root: str | Path, cache_dir: str | Path, snapshot_id: str) -> list[CodeNode] | None:
+    if not snapshot_id:
+        return None
+    path = _snapshot_nodes_file(Path(root), cache_dir, snapshot_id)
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("snapshot_id") != snapshot_id:
+            return None
+        raw_nodes = data.get("nodes")
+        if not isinstance(raw_nodes, list):
+            return None
+        return [CodeNode(**n) for n in raw_nodes]
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def remove_snapshot_nodes(root: str | Path, cache_dir: str | Path, snapshot_id: str) -> None:
+    if not snapshot_id:
+        return
+    path = _snapshot_nodes_file(Path(root), cache_dir, snapshot_id)
+    try:
+        if path.exists():
+            path.unlink()
+    except OSError:
+        pass
+
+
 def save_repo_scope(root: str | Path, cache_dir: str | Path,
                     subdir: str = "", exclude_patterns: list[str] | None = None,
-                    languages: list[str] | None = None) -> dict:
+                    languages: list[str] | None = None, *, strict: bool = False) -> dict:
     scope = _norm_scope(subdir, exclude_patterns, languages)
     path = _scope_file(Path(root), cache_dir)
     try:
         _atomic_write_json(path, scope)
     except OSError:
-        pass
+        if strict:
+            raise
     return scope
 
 
@@ -139,10 +213,13 @@ def load_repo_scope(root: str | Path, cache_dir: str | Path) -> dict:
 
 
 def save_published_manifest(root: str | Path, cache_dir: str | Path, manifest: dict) -> None:
-    try:
-        _atomic_write_json(_published_file(Path(root), cache_dir), manifest)
-    except OSError:
-        pass
+    """Persist published snapshot manifest atomically; NEVER swallow write errors."""
+    path = _published_file(Path(root), cache_dir)
+    _atomic_write_json(path, manifest)
+    # Read-back verification ensures the published pointer is recoverable after restart.
+    loaded = load_published_manifest(root, cache_dir)
+    if not loaded or loaded.get("snapshot_id") != manifest.get("snapshot_id"):
+        raise OSError(f"Published manifest read-back verification failed for {path}")
 
 
 def load_published_manifest(root: str | Path, cache_dir: str | Path) -> dict | None:
@@ -174,21 +251,29 @@ def load_build_state(root: str | Path, cache_dir: str | Path) -> dict | None:
         return None
 
 
-def commit_parse_cache(root: str | Path, cache_dir: str | Path, cache_payload: dict) -> None:
+def commit_parse_cache(root: str | Path, cache_dir: str | Path, cache_payload: dict,
+                       *, strict: bool = False) -> None:
     try:
         _atomic_write_json(_cache_file(Path(root), cache_dir), cache_payload)
     except OSError:
-        pass
+        if strict:
+            raise
 
 
 def remove_repo_cache(root: str | Path, cache_dir: str | Path) -> None:
     base = Path(root)
-    for p in (
+    key = hashlib.sha256(str(base.resolve()).encode("utf-8")).hexdigest()[:16]
+    targets = [
         _cache_file(base, cache_dir),
         _scope_file(base, cache_dir),
         _published_file(base, cache_dir),
         _build_state_file(base, cache_dir),
-    ):
+        _branch_file(base, cache_dir),
+    ]
+    cdir = Path(cache_dir)
+    if cdir.exists():
+        targets.extend(cdir.glob(f"snap-{key}-*.json"))
+    for p in targets:
         try:
             if p.exists():
                 p.unlink()
@@ -239,6 +324,9 @@ def read_index_metadata(root: str | Path, cache_dir: str | Path) -> dict:
         "nodes_count": 0,
         "reused_files": 0,
         "reparsed_files": 0,
+        "embedded_chunks": 0,
+        "reused_chunks": 0,
+        "tracked_branch": load_repo_branch(base, cache_dir),
         "scope": scope,
         "last_build_status": build_state.get("status"),
         "last_build_error": build_state.get("error"),
@@ -274,6 +362,9 @@ def read_index_metadata(root: str | Path, cache_dir: str | Path) -> dict:
             "nodes_count": published.get("nodes_count", 0),
             "reused_files": published.get("reused_files", 0),
             "reparsed_files": published.get("reparsed_files", 0),
+            "embedded_chunks": published.get("embedded_chunks", 0),
+            "reused_chunks": published.get("reused_chunks", 0),
+            "tracked_branch": published.get("branch") or load_repo_branch(base, cache_dir),
         })
         return meta
 

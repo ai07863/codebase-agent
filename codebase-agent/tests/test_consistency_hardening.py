@@ -141,6 +141,7 @@ def _isolate_web_env(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(web_main, "_indexes", {})
     monkeypatch.setattr(web_main, "_cache", {})
     monkeypatch.setattr(web_main, "_snapshots", {})
+    monkeypatch.setattr(web_main, "_handles", {})
 
 
 # ---------------------------------------------------------------------------
