@@ -1,0 +1,171 @@
+{
+  "target_repo": "D:\\study_ai\\llm-gateway",
+  "gateway_url": "http://127.0.0.1:8090/v1",
+  "model": "deepseek-v4.1-flash",
+  "params": {
+    "kernel_concurrency": 30,
+    "stampede_concurrency": 40,
+    "live_stream_concurrency": 12,
+    "live_coalesce_concurrency": 10
+  },
+  "layer_a_kernel_stress": {
+    "a1_read_write_refresh_storm": {
+      "concurrency": 30,
+      "wall_ms": 11833,
+      "succeeded": 30,
+      "failed": 0,
+      "errors": [],
+      "ttft_ms": {
+        "count": 30,
+        "min": 4400.0,
+        "p50": 5716.0,
+        "p95": 7672.0,
+        "p99": 7674.0,
+        "max": 7674.0
+      },
+      "elapsed_ms": {
+        "count": 30,
+        "min": 7382.0,
+        "p50": 9321.0,
+        "p95": 10670.0,
+        "p99": 10672.0,
+        "max": 10672.0
+      },
+      "distinct_snapshots_served": 1,
+      "refreshes": [
+        {
+          "round": 1,
+          "http_status": 200,
+          "elapsed_ms": 4927
+        },
+        {
+          "round": 2,
+          "http_status": 200,
+          "elapsed_ms": 3723
+        }
+      ],
+      "conversations_persisted_2_msgs": "30/30",
+      "post_test_handle_ref_count": 0,
+      "post_test_chroma_collections": 1
+    },
+    "a2_cancel_storm": {
+      "concurrency": 30,
+      "wall_ms": 5801,
+      "aborted_clients": 30,
+      "server_active_mock_streams_after": 0,
+      "post_test_handle_ref_count": 0,
+      "threads_before": 47,
+      "threads_after": 42,
+      "thread_delta": -5,
+      "post_storm_probe_http": 200
+    },
+    "a3_cache_stampede_vs_warm": {
+      "concurrency": 40,
+      "cold_burst": {
+        "wall_ms": 3605,
+        "succeeded": 40,
+        "upstream_llm_calls": 1,
+        "elapsed_ms": {
+          "count": 40,
+          "min": 3413.0,
+          "p50": 3533.0,
+          "p95": 3582.0,
+          "p99": 3587.0,
+          "max": 3587.0
+        }
+      },
+      "warm_cache_burst": {
+        "wall_ms": 2998,
+        "succeeded": 40,
+        "upstream_llm_calls": 0,
+        "qps": 13.3,
+        "elapsed_ms": {
+          "count": 40,
+          "min": 2298.0,
+          "p50": 2501.0,
+          "p95": 2929.0,
+          "p99": 2936.0,
+          "max": 2936.0
+        }
+      }
+    }
+  },
+  "layer_b_live_gateway_load": {
+    "b1_concurrent_live_streams_with_refresh": {
+      "concurrency": 12,
+      "wall_ms": 25102,
+      "succeeded": 12,
+      "failed": 0,
+      "success_rate": 1.0,
+      "errors": [],
+      "ttft_ms": {
+        "count": 12,
+        "min": 7908.0,
+        "p50": 14453.0,
+        "p95": 17855.0,
+        "p99": 17855.0,
+        "max": 17855.0
+      },
+      "elapsed_ms": {
+        "count": 12,
+        "min": 10245.0,
+        "p50": 18598.0,
+        "p95": 25096.0,
+        "p99": 25096.0,
+        "max": 25096.0
+      },
+      "total_output_chars": 17034,
+      "aggregate_chars_per_sec": 678.6,
+      "citations_valid": 107,
+      "citations_total": 107,
+      "mid_flight_refresh": {
+        "http_status": 200,
+        "elapsed_ms": 1811
+      },
+      "post_test_handle_ref_count": 0,
+      "post_test_chroma_collections": 1
+    },
+    "b2_identical_query_burst": {
+      "concurrency": 10,
+      "cold_burst": {
+        "wall_ms": 13987,
+        "succeeded": 10,
+        "coalesced_or_cached_traces": 9,
+        "gateway_records_added": 3,
+        "errors": [],
+        "elapsed_ms": {
+          "count": 10,
+          "min": 13945.0,
+          "p50": 13965.0,
+          "p95": 13979.0,
+          "p99": 13979.0,
+          "max": 13979.0
+        }
+      },
+      "warm_agent_cache_burst": {
+        "wall_ms": 788,
+        "succeeded": 10,
+        "qps": 12.7,
+        "elapsed_ms": {
+          "count": 10,
+          "min": 756.0,
+          "p50": 775.0,
+          "p95": 783.0,
+          "p99": 783.0,
+          "max": 783.0
+        }
+      }
+    },
+    "llm_gateway_usage_delta": {
+      "records_added": 39,
+      "provider_breakdown": {
+        "openai": 39
+      },
+      "delta_cache_hits": 0,
+      "delta_prompt_tokens": 145672,
+      "delta_completion_tokens": 18661,
+      "delta_cost_usd": 0.440632,
+      "month_saved_after": 0.025712
+    }
+  }
+}

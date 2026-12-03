@@ -668,3 +668,222 @@ def test_live_eval_evidence_and_gate_checks_distinguish_relevance_abstention_and
         "unanswerable_abstained_correctly",
     ):
         assert expected_fail in gate["failed_checks"]
+
+
+# ---------------------------------------------------------------------------
+# High-concurrency optimizations: singleflight, embedder LRU+lock, SQLite WAL
+# ---------------------------------------------------------------------------
+
+def test_singleflight_coalesces_concurrent_cold_queries_and_falls_back_on_leader_error(tmp_path: Path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from code_parser.ast_parser import parse_repo
+    from config.settings import Settings
+    from retrieval.ast_index import ASTIndex
+
+    repo = tmp_path / "sf_repo"
+    repo.mkdir()
+    (repo / "mod.py").write_text("def compute():\n    return 42\n", encoding="utf-8")
+    nodes = parse_repo(str(repo))
+    ast_idx = ASTIndex(nodes)
+    cfg = Settings(llm_api_key="k", llm_base_url="http://localhost:9999/v1")
+
+    class _MemCache:
+        def __init__(self):
+            self._d: dict[str, str] = {}
+            self._lock = threading.Lock()
+        def get(self, k: str):
+            with self._lock:
+                return self._d.get(k)
+        def set(self, k: str, v: str, ttl: int = 86400):
+            with self._lock:
+                self._d[k] = v
+        def clear(self):
+            with self._lock:
+                self._d.clear()
+
+    mem_cache = _MemCache()
+    monkeypatch.setattr(rl, "_open_cache", lambda _s: mem_cache)
+    monkeypatch.setattr(rl, "OpenAI", lambda **kw: SimpleNamespace())
+
+    # 1. 8 concurrent identical cold queries -> ONLY 1 upstream LLM call
+    call_lock = threading.Lock()
+    call_count = {"n": 0}
+
+    def _slow_react_chat(*args, **kwargs):
+        with call_lock:
+            call_count["n"] += 1
+        time.sleep(0.12)
+        return "coalesced answer", 10, 5, 0
+
+    monkeypatch.setattr(rl, "_run_react_chat", _slow_react_chat)
+    traces = [{} for _ in range(8)]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        answers = list(pool.map(
+            lambda i: rl.process_query(
+                "what does compute return?", str(repo), None, ast_idx,
+                _CountingEmbedder(), cfg, trace=traces[i], index_version="v1",
+            ),
+            range(8),
+        ))
+
+    assert call_count["n"] == 1
+    assert all(a == "coalesced answer" for a in answers)
+    assert sum(1 for tr in traces if tr.get("coalesced")) == 7
+    assert sum(1 for tr in traces if not tr.get("cached")) == 1
+    # Mutating one caller's citations list must not leak to another
+    traces[0]["citations"].append({"file_path": "mutated.py"})
+    assert all(c.get("file_path") != "mutated.py" for c in traces[1]["citations"])
+
+    # 2. Leader failure wakes followers to retry independently (no failure propagation, no hang)
+    mem_cache.clear()
+    leader_entered = threading.Event()
+    fail_state = {"n": 0}
+
+    def _fail_first_then_ok(*args, **kwargs):
+        with call_lock:
+            fail_state["n"] += 1
+            cur = fail_state["n"]
+        if cur == 1:
+            leader_entered.set()
+            time.sleep(0.12)
+            raise RuntimeError("transient upstream error")
+        return "recovered answer", 8, 4, 0
+
+    monkeypatch.setattr(rl, "_run_react_chat", _fail_first_then_ok)
+    t_leader: dict = {}
+    t_follower: dict = {}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_leader = pool.submit(
+            rl.process_query, "retry question", str(repo), None, ast_idx,
+            _CountingEmbedder(), cfg, trace=t_leader, index_version="v1",
+        )
+        assert leader_entered.wait(timeout=2.0)
+        fut_follower = pool.submit(
+            rl.process_query, "retry question", str(repo), None, ast_idx,
+            _CountingEmbedder(), cfg, trace=t_follower, index_version="v1",
+        )
+        res_leader = fut_leader.result(timeout=5.0)
+        res_follower = fut_follower.result(timeout=5.0)
+
+    assert t_leader["llm_ok"] is False
+    assert "不可用" in res_leader
+    assert res_follower == "recovered answer"
+    assert t_follower["llm_ok"] is True
+
+    # 3. Streaming path also coalesces concurrent identical cold streams
+    mem_cache.clear()
+    stream_calls = {"n": 0}
+
+    def _fake_stream_completion(*args, **kwargs):
+        with call_lock:
+            stream_calls["n"] += 1
+        time.sleep(0.12)
+        return [
+            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="stream-", tool_calls=None), finish_reason=None)]),
+            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="ok", tool_calls=None), finish_reason="stop")]),
+        ]
+
+    monkeypatch.setattr(rl, "_create_stream_completion", _fake_stream_completion)
+    s_traces = [{}, {}]
+
+    def _consume_stream(idx: int) -> str:
+        return "".join(
+            ev["content"]
+            for ev in rl.stream_query_events(
+                "stream coalesce q", str(repo), None, ast_idx,
+                _CountingEmbedder(), cfg, trace=s_traces[idx], index_version="v1",
+            )
+            if ev.get("type") == "chunk"
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        s_answers = list(pool.map(_consume_stream, [0, 1]))
+    assert stream_calls["n"] == 1
+    assert s_answers == ["stream-ok", "stream-ok"]
+    assert sum(1 for tr in s_traces if tr.get("coalesced")) == 1
+
+
+def test_embedder_caches_single_queries_and_serializes_concurrent_calls():
+    from collections import OrderedDict
+    from concurrent.futures import ThreadPoolExecutor
+    from embedding.embedder import Embedder
+
+    class _FakeVec:
+        def __init__(self, vals):
+            self._vals = vals
+        def tolist(self):
+            return list(self._vals)
+
+    class _FakeModel:
+        def __init__(self):
+            self.calls = 0
+            self.in_flight = 0
+            self.max_in_flight = 0
+            self._m_lock = threading.Lock()
+
+        def encode(self, texts, normalize_embeddings=True):
+            with self._m_lock:
+                self.calls += 1
+                self.in_flight += 1
+                if self.in_flight > self.max_in_flight:
+                    self.max_in_flight = self.in_flight
+            try:
+                time.sleep(0.025)
+                return [_FakeVec([float(len(t)), 1.0]) for t in texts]
+            finally:
+                with self._m_lock:
+                    self.in_flight -= 1
+
+    emb = object.__new__(Embedder)
+    emb.model_name = "fake"
+    emb.model = _FakeModel()
+    emb._encode_lock = threading.Lock()
+    emb._cache_lock = threading.Lock()
+    emb._query_cache = OrderedDict()
+
+    # 1. 12 concurrent calls with the same short query -> encoded ONCE, no shared list mutation
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        same_vecs = list(pool.map(lambda _: emb.encode(["how does router work?"]), range(12)))
+    assert emb.model.calls == 1
+    assert emb.model.max_in_flight == 1
+    assert all(v == [[21.0, 1.0]] for v in same_vecs)
+    same_vecs[0][0][0] = 999.0
+    assert emb.encode(["how does router work?"]) == [[21.0, 1.0]]
+
+    # 2. 6 concurrent calls with distinct texts -> serialized (max_in_flight == 1)
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        distinct_vecs = list(pool.map(lambda i: emb.encode([f"distinct query #{i}"]), range(6)))
+    assert len(distinct_vecs) == 6
+    assert emb.model.calls == 7
+    assert emb.model.max_in_flight == 1
+
+
+def test_conversation_store_concurrent_reads_and_writes(tmp_path: Path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    store = ConversationStore(str(tmp_path / "concurrent_wal.db"))
+    try:
+        conv_ids = [store.create("repo-a", f"conv-{i}", workspace_id=f"ws-{i % 4}") for i in range(4)]
+
+        def _worker(idx: int) -> None:
+            ws = f"ws-{idx % 4}"
+            cid = conv_ids[idx % 4]
+            store.add_message(cid, "user", f"q-{idx}", workspace_id=ws)
+            store.add_trace({"repo": "repo-a", "conversation_id": cid, "question": f"q-{idx}", "llm_ok": True}, workspace_id=ws)
+            assert store.belongs_to(cid, ws) is True
+            got = store.get(cid, workspace_id=ws)
+            assert got is not None
+            assert store.message_count(cid) >= 1
+            _ = store.recent_traces(limit=10, workspace_id=ws)
+            _ = store.metrics_summary(days=1, workspace_id=ws)
+
+        with ThreadPoolExecutor(max_workers=20) as pool:
+            futs = [pool.submit(_worker, i) for i in range(40)]
+            for fut in futs:
+                fut.result(timeout=10.0)
+
+        assert sum(store.message_count(cid) for cid in conv_ids) == 40
+        total_traces = sum(len(store.recent_traces(limit=100, workspace_id=f"ws-{i}")) for i in range(4))
+        assert total_traces == 40
+    finally:
+        store.close()

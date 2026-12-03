@@ -10,6 +10,7 @@ import subprocess
 import time
 import traceback
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -101,6 +102,7 @@ _handles: dict[str, _SnapshotHandle] = {}
 _repo_generations: dict[str, int] = {}
 _repo_locks_guard = Lock()
 _repo_locks: dict[str, Lock] = {}
+_stream_executor = ThreadPoolExecutor(max_workers=64, thread_name_prefix="cba-stream")
 _MAX_TASKS = 100
 
 _GATEWAY_MODELS_FALLBACK = [
@@ -1399,7 +1401,7 @@ def query_repo_stream(repo_name: str, req: QueryRequest, request: Request):
             _release_handle(handle)
             ev_queue.put((_SENTINEL, None))
 
-    Thread(target=_producer, daemon=True).start()
+    _stream_executor.submit(_producer)
 
     async def event_gen():
         collected: list[str] = []

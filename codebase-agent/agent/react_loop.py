@@ -3,7 +3,9 @@ import json
 import logging
 import re
 import subprocess
+import threading
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterator
 from openai import (
@@ -19,7 +21,7 @@ from agent.router import classify_query, is_overview_query
 from agent.tools.file_reader import read_file_tool
 from code_parser.relationship import build_project_map, find_callers
 from code_parser.repo_cache import load_repo_scope, source_fingerprint
-from cache.redis_cache import Cache, get_shared_cache, mark_cache_failed
+from cache.redis_cache import Cache, get_shared_cache, is_cache_circuit_open, mark_cache_failed
 from web.files import resolve_repo_file
 
 
@@ -730,7 +732,7 @@ def _open_cache(settings: Settings) -> Cache | None:
 
 
 def _cache_get(cache: Cache | None, key: str) -> str | None:
-    if cache is None:
+    if cache is None or is_cache_circuit_open(cache):
         return None
     try:
         return cache.get(key)
@@ -740,7 +742,7 @@ def _cache_get(cache: Cache | None, key: str) -> str | None:
 
 
 def _cache_set(cache: Cache | None, key: str, value: str, ttl: int = 86400) -> None:
-    if cache is None:
+    if cache is None or is_cache_circuit_open(cache):
         return
     try:
         cache.set(key, value, ttl=ttl)
@@ -830,6 +832,71 @@ def _record_cost(trace: dict, settings: Settings, answer: str,
     )
 
 
+@dataclass
+class _InflightSlot:
+    event: threading.Event = field(default_factory=threading.Event)
+    result: dict | None = None
+    error: Exception | None = None
+
+
+_INFLIGHT_LOCK = threading.Lock()
+_INFLIGHT: dict[str, _InflightSlot] = {}
+
+
+def _acquire_inflight(cache: Cache | None, cache_key: str) -> tuple[str, _InflightSlot | None, str | None]:
+    """Singleflight coordinator for cache_key.
+
+    Returns:
+      ("hit", None, cached_raw) if cache already has a value,
+      ("leader", slot, None) if caller owns computing and publishing this key,
+      ("follower", slot, None) if caller should wait for an existing leader.
+    """
+    if cache is None or not cache_key:
+        return "bypass", None, None
+    cached_raw = _cache_get(cache, cache_key)
+    if cached_raw:
+        return "hit", None, cached_raw
+    with _INFLIGHT_LOCK:
+        existing = _INFLIGHT.get(cache_key)
+        if existing is not None:
+            return "follower", existing, None
+        # Double-check cache under lock in case a leader just populated it.
+        cached_raw = _cache_get(cache, cache_key)
+        if cached_raw:
+            return "hit", None, cached_raw
+        slot = _InflightSlot()
+        _INFLIGHT[cache_key] = slot
+        return "leader", slot, None
+
+
+def _finish_inflight(cache_key: str, slot: _InflightSlot | None, *,
+                     result: dict | None = None, error: Exception | None = None) -> None:
+    if slot is None:
+        return
+    slot.result = result
+    slot.error = error
+    with _INFLIGHT_LOCK:
+        if _INFLIGHT.get(cache_key) is slot:
+            _INFLIGHT.pop(cache_key, None)
+    slot.event.set()
+
+
+def _apply_cached_entry(trace: dict, entry: dict, *, commit_sha: str | None,
+                        snapshot_id: str, coalesced: bool = False) -> str:
+    trace.update({
+        "cached": True,
+        "coalesced": coalesced,
+        "llm_ok": True,
+        "status": "completed",
+        "answer_len": len(entry["answer"]),
+        "citations": list(entry.get("citations") or []),
+        "commit_sha": entry.get("commit_sha") or (commit_sha or ""),
+        "snapshot_id": entry.get("snapshot_id") or snapshot_id,
+        "route": entry.get("route") or trace.get("route") or "",
+    })
+    return entry["answer"]
+
+
 def process_query(query: str, repo_path: str, vector_store: VectorStore,
                   ast_index: ASTIndex, embedder: Embedder, settings: Settings,
                   history: list[dict] | None = None,
@@ -848,87 +915,105 @@ def process_query(query: str, repo_path: str, vector_store: VectorStore,
         repo_name, repo_path, query, settings, history, recall, effective_model,
         index_version=index_version, scope=scope,
     ) if cache else ""
-    cached_raw = _cache_get(cache, cache_key)
-    if cached_raw:
-        entry = _unpack_cached_result(cached_raw)
-        trace.update({
-            "cached": True,
-            "llm_ok": True,
-            "status": "completed",
-            "answer_len": len(entry["answer"]),
-            "citations": entry["citations"],
-            "commit_sha": entry["commit_sha"] or (commit_sha or ""),
-            "snapshot_id": entry["snapshot_id"] or snapshot_id,
-            "route": entry["route"] or trace.get("route") or "",
-        })
-        return entry["answer"]
 
-    client = OpenAI(api_key=settings.llm_api_key, base_url=settings.llm_base_url)
-    results, messages = _prepare_query(
-        query, repo_path, vector_store, ast_index, embedder, settings, history, recall, trace,
-        effective_model, commit_sha=commit_sha, snapshot_id=snapshot_id,
-    )
+    role, slot, cached_raw = _acquire_inflight(cache, cache_key)
+    if role == "hit" and cached_raw:
+        return _apply_cached_entry(trace, _unpack_cached_result(cached_raw),
+                                   commit_sha=commit_sha, snapshot_id=snapshot_id)
+    if role == "follower" and slot is not None:
+        slot.event.wait()
+        if slot.result is not None and slot.error is None:
+            return _apply_cached_entry(trace, slot.result, commit_sha=commit_sha,
+                                       snapshot_id=snapshot_id, coalesced=True)
+        # Leader failed or degraded: check cache once, otherwise run independently without holding slot.
+        retry_cached = _cache_get(cache, cache_key)
+        if retry_cached:
+            return _apply_cached_entry(trace, _unpack_cached_result(retry_cached),
+                                       commit_sha=commit_sha, snapshot_id=snapshot_id, coalesced=True)
+        slot = None
 
-    started = time.perf_counter()
-    degraded = False
-    status = "completed"
-    prompt_tokens = 0
-    completion_tokens = 0
-    chat_meta: dict = {}
+    leader_result: dict | None = None
+    leader_error: Exception | None = None
     try:
+        client = OpenAI(api_key=settings.llm_api_key, base_url=settings.llm_base_url)
+        results, messages = _prepare_query(
+            query, repo_path, vector_store, ast_index, embedder, settings, history, recall, trace,
+            effective_model, commit_sha=commit_sha, snapshot_id=snapshot_id,
+        )
+
+        started = time.perf_counter()
+        degraded = False
+        status = "completed"
+        prompt_tokens = 0
+        completion_tokens = 0
+        chat_meta: dict = {}
         try:
-            answer, prompt_tokens, completion_tokens, _tool_calls = _run_react_chat(
-                client, effective_model, messages,
-                repo_path, vector_store, ast_index, embedder,
-                timeout=settings.llm_timeout, retries=settings.llm_retries,
-                meta=chat_meta,
-                commit_sha=trace.get("commit_sha") or commit_sha,
-            )
-        except TypeError:
-            # Compatibility with unit test doubles that omit the optional meta/commit_sha kwargs.
-            answer, prompt_tokens, completion_tokens, _tool_calls = _run_react_chat(
-                client, effective_model, messages,
-                repo_path, vector_store, ast_index, embedder,
-                timeout=settings.llm_timeout, retries=settings.llm_retries,
-            )
-        finish_reason = chat_meta.get("finish_reason")
-        if finish_reason:
-            trace["finish_reason"] = finish_reason
-        if chat_meta.get("tool_citations"):
-            trace["citations"] = _merge_citations(trace.get("citations") or [], chat_meta["tool_citations"])
-        if finish_reason == "length":
-            degraded = True
-            status = "partial"
-            trace["llm_ok"] = False
-            trace["llm_error"] = "OutputTruncated(finish_reason=length)"
-        elif finish_reason == "content_filter":
-            degraded = True
-            status = "partial" if answer else "failed"
-            trace["llm_ok"] = False
-            trace["llm_error"] = "ContentFiltered(finish_reason=content_filter)"
-        elif not (answer or "").strip():
+            try:
+                answer, prompt_tokens, completion_tokens, _tool_calls = _run_react_chat(
+                    client, effective_model, messages,
+                    repo_path, vector_store, ast_index, embedder,
+                    timeout=settings.llm_timeout, retries=settings.llm_retries,
+                    meta=chat_meta,
+                    commit_sha=trace.get("commit_sha") or commit_sha,
+                )
+            except TypeError:
+                # Compatibility with unit test doubles that omit the optional meta/commit_sha kwargs.
+                answer, prompt_tokens, completion_tokens, _tool_calls = _run_react_chat(
+                    client, effective_model, messages,
+                    repo_path, vector_store, ast_index, embedder,
+                    timeout=settings.llm_timeout, retries=settings.llm_retries,
+                )
+            finish_reason = chat_meta.get("finish_reason")
+            if finish_reason:
+                trace["finish_reason"] = finish_reason
+            if chat_meta.get("tool_citations"):
+                trace["citations"] = _merge_citations(trace.get("citations") or [], chat_meta["tool_citations"])
+            if finish_reason == "length":
+                degraded = True
+                status = "partial"
+                trace["llm_ok"] = False
+                trace["llm_error"] = "OutputTruncated(finish_reason=length)"
+            elif finish_reason == "content_filter":
+                degraded = True
+                status = "partial" if answer else "failed"
+                trace["llm_ok"] = False
+                trace["llm_error"] = "ContentFiltered(finish_reason=content_filter)"
+            elif not (answer or "").strip():
+                degraded = True
+                status = "failed"
+                trace["llm_ok"] = False
+                trace["llm_error"] = "EmptyModelResponse"
+            else:
+                trace["llm_ok"] = True
+        except Exception as exc:
             degraded = True
             status = "failed"
             trace["llm_ok"] = False
-            trace["llm_error"] = "EmptyModelResponse"
-        else:
-            trace["llm_ok"] = True
-    except Exception as exc:
-        degraded = True
-        status = "failed"
-        trace["llm_ok"] = False
-        trace["llm_error"] = f"{type(exc).__name__}: {exc}"[:200]
-        trace["fallback"] = True
-        logger.error("LLM failed, degrading to retrieval list: %s", exc)
-        answer = _fallback_answer(results, exc)
-    finally:
-        trace["status"] = status
-        trace["llm_latency_ms"] = int((time.perf_counter() - started) * 1000)
+            trace["llm_error"] = f"{type(exc).__name__}: {exc}"[:200]
+            trace["fallback"] = True
+            logger.error("LLM failed, degrading to retrieval list: %s", exc)
+            answer = _fallback_answer(results, exc)
+        finally:
+            trace["status"] = status
+            trace["llm_latency_ms"] = int((time.perf_counter() - started) * 1000)
 
-    _record_cost(trace, settings, answer, prompt_tokens, completion_tokens)
-    if not degraded and status == "completed" and answer:
-        _cache_set(cache, cache_key, _pack_cached_result(answer, trace))
-    return answer
+        _record_cost(trace, settings, answer, prompt_tokens, completion_tokens)
+        if not degraded and status == "completed" and answer:
+            _cache_set(cache, cache_key, _pack_cached_result(answer, trace))
+            leader_result = {
+                "answer": answer,
+                "citations": list(trace.get("citations") or []),
+                "commit_sha": trace.get("commit_sha") or "",
+                "snapshot_id": trace.get("snapshot_id") or "",
+                "route": trace.get("route") or "",
+            }
+        return answer
+    except Exception as exc:
+        leader_error = exc
+        raise
+    finally:
+        if role == "leader":
+            _finish_inflight(cache_key, slot, result=leader_result, error=leader_error)
 
 
 def _format_tool_status(name: str, raw_args: str) -> str:
@@ -1003,243 +1088,268 @@ def stream_query_events(query: str, repo_path: str, vector_store: VectorStore,
         repo_name, repo_path, query, settings, history, recall, effective_model,
         index_version=index_version, scope=scope,
     ) if cache else ""
-    cached_raw = _cache_get(cache, cache_key)
-    if cached_raw:
-        entry = _unpack_cached_result(cached_raw)
-        trace.update({
-            "cached": True,
-            "llm_ok": True,
-            "status": "completed",
-            "answer_len": len(entry["answer"]),
-            "citations": entry["citations"],
-            "commit_sha": entry["commit_sha"] or (commit_sha or ""),
-            "snapshot_id": entry["snapshot_id"] or snapshot_id,
-            "route": entry["route"] or trace.get("route") or "",
-        })
-        yield {"type": "chunk", "content": entry["answer"]}
-        return
-
-    client = OpenAI(api_key=settings.llm_api_key, base_url=settings.llm_base_url)
-    results, messages = _prepare_query(
-        query, repo_path, vector_store, ast_index, embedder, settings, history, recall, trace,
-        effective_model, commit_sha=commit_sha, snapshot_id=snapshot_id,
-    )
-
-    started = time.perf_counter()
-    chunks: list[str] = []
-    degraded = False
-    status = "completed"
-    last_finish_reason: str | None = None
-    tool_count = 0
-    working = list(messages)
-    tool_notes: list[tuple[str, str]] = []
-    tool_citations: list[dict] = []
-    tools = _AGENT_TOOLS if enable_tools else None
 
     def _is_cancelled() -> bool:
         return bool(cancel_event is not None and cancel_event.is_set())
 
-    try:
-        for round_idx in range(_MAX_TOOL_ROUNDS):
+    role, slot, cached_raw = _acquire_inflight(cache, cache_key)
+    if role == "hit" and cached_raw:
+        ans = _apply_cached_entry(trace, _unpack_cached_result(cached_raw),
+                                  commit_sha=commit_sha, snapshot_id=snapshot_id)
+        yield {"type": "chunk", "content": ans}
+        return
+    if role == "follower" and slot is not None:
+        while not slot.event.wait(timeout=0.05):
             if _is_cancelled():
-                status = "cancelled"
-                degraded = True
-                break
-            use_tools = tools if round_idx < _MAX_TOOL_ROUNDS - 1 else None
-            req_messages = (
-                _build_synthesis_messages(messages, tool_notes)
-                if (use_tools is None and tool_notes)
-                else working
-            )
-            stream = _create_stream_completion(
-                client, effective_model, req_messages, timeout=settings.llm_timeout, tools=use_tools
-            )
-            round_text: list[str] = []
-            tc_acc: dict[int, dict] = {}
-            round_finish_reason: str | None = None
-            dsml_leaked = False
+                trace.update({"llm_ok": False, "status": "cancelled", "llm_error": "CancelledByClient"})
+                return
+        if slot.result is not None and slot.error is None:
+            ans = _apply_cached_entry(trace, slot.result, commit_sha=commit_sha,
+                                      snapshot_id=snapshot_id, coalesced=True)
+            yield {"type": "chunk", "content": ans}
+            return
+        retry_cached = _cache_get(cache, cache_key)
+        if retry_cached:
+            ans = _apply_cached_entry(trace, _unpack_cached_result(retry_cached),
+                                      commit_sha=commit_sha, snapshot_id=snapshot_id, coalesced=True)
+            yield {"type": "chunk", "content": ans}
+            return
+        slot = None
 
-            try:
-                for event in stream:
-                    if _is_cancelled():
-                        status = "cancelled"
-                        degraded = True
-                        _close_stream_quietly(stream)
-                        break
-                    choices = getattr(event, "choices", None) or []
-                    if not choices:
-                        continue
-                    fr = getattr(choices[0], "finish_reason", None)
-                    if fr:
-                        round_finish_reason = str(fr)
-                    delta = getattr(choices[0], "delta", None)
-                    if delta is None:
-                        continue
-                    piece = getattr(delta, "content", None)
-                    if piece:
-                        round_text.append(piece)
-                        joined = "".join(round_text)
-                        if _has_raw_tool_markup(joined):
-                            dsml_leaked = True
-                            _close_stream_quietly(stream)
-                            break
-                        chunks.append(piece)
-                        yield {"type": "chunk", "content": piece}
+    leader_result: dict | None = None
+    leader_error: Exception | None = None
+    try:
+        client = OpenAI(api_key=settings.llm_api_key, base_url=settings.llm_base_url)
+        results, messages = _prepare_query(
+            query, repo_path, vector_store, ast_index, embedder, settings, history, recall, trace,
+            effective_model, commit_sha=commit_sha, snapshot_id=snapshot_id,
+        )
 
-                    delta_tcs = getattr(delta, "tool_calls", None) or []
-                    for dtc in delta_tcs:
-                        idx = getattr(dtc, "index", 0)
-                        idx = 0 if idx is None else int(idx)
-                        entry = tc_acc.setdefault(idx, {
-                            "id": "",
-                            "type": "function",
-                            "function": {"name": "", "arguments": ""},
-                        })
-                        if getattr(dtc, "id", None):
-                            entry["id"] = dtc.id
-                        fn = getattr(dtc, "function", None)
-                        if fn is not None:
-                            if getattr(fn, "name", None):
-                                entry["function"]["name"] += fn.name
-                            if getattr(fn, "arguments", None):
-                                entry["function"]["arguments"] += fn.arguments
-            finally:
-                if status == "cancelled" or dsml_leaked:
-                    _close_stream_quietly(stream)
+        started = time.perf_counter()
+        chunks: list[str] = []
+        degraded = False
+        status = "completed"
+        last_finish_reason: str | None = None
+        tool_count = 0
+        working = list(messages)
+        tool_notes: list[tuple[str, str]] = []
+        tool_citations: list[dict] = []
+        tools = _AGENT_TOOLS if enable_tools else None
 
-            if round_finish_reason:
-                last_finish_reason = round_finish_reason
-
-            if status == "cancelled":
-                break
-
-            ordered_tcs = [
-                tc_acc[i] for i in sorted(tc_acc)
-                if tc_acc[i]["function"]["name"]
-            ]
-            if not ordered_tcs or not use_tools or round_finish_reason == "length":
-                # If a model leaked DSML or returned empty after gathering tool notes, run clean flattened synthesis.
-                if (dsml_leaked or not "".join(chunks).strip()) and tool_notes and req_messages is working:
-                    synth_stream = _create_stream_completion(
-                        client, effective_model, _build_synthesis_messages(messages, tool_notes),
-                        timeout=settings.llm_timeout, tools=None,
-                    )
-                    try:
-                        for ev2 in synth_stream:
-                            if _is_cancelled():
-                                status = "cancelled"
-                                degraded = True
-                                _close_stream_quietly(synth_stream)
-                                break
-                            ch2 = getattr(ev2, "choices", None) or []
-                            if not ch2:
-                                continue
-                            fr2 = getattr(ch2[0], "finish_reason", None)
-                            if fr2:
-                                last_finish_reason = str(fr2)
-                            d2 = getattr(ch2[0], "delta", None)
-                            p2 = getattr(d2, "content", None) if d2 is not None else None
-                            if p2 and not _has_raw_tool_markup(p2):
-                                chunks.append(p2)
-                                yield {"type": "chunk", "content": p2}
-                    finally:
-                        if status == "cancelled":
-                            _close_stream_quietly(synth_stream)
-                break
-
-            for pos, tc in enumerate(ordered_tcs):
-                if not tc["id"]:
-                    tc["id"] = f"call_{round_idx}_{pos}"
-
-            working.append({
-                "role": "assistant",
-                "content": "".join(round_text),
-                "tool_calls": ordered_tcs,
-            })
-            # Guarantee every declared tool_call_id receives a tool result message.
-            for idx_tc, tc in enumerate(ordered_tcs):
+        try:
+            for round_idx in range(_MAX_TOOL_ROUNDS):
                 if _is_cancelled():
                     status = "cancelled"
                     degraded = True
                     break
-                if idx_tc >= _MAX_TOOLS_PER_ROUND:
+                use_tools = tools if round_idx < _MAX_TOOL_ROUNDS - 1 else None
+                req_messages = (
+                    _build_synthesis_messages(messages, tool_notes)
+                    if (use_tools is None and tool_notes)
+                    else working
+                )
+                stream = _create_stream_completion(
+                    client, effective_model, req_messages, timeout=settings.llm_timeout, tools=use_tools
+                )
+                round_text: list[str] = []
+                tc_acc: dict[int, dict] = {}
+                round_finish_reason: str | None = None
+                dsml_leaked = False
+
+                try:
+                    for event in stream:
+                        if _is_cancelled():
+                            status = "cancelled"
+                            degraded = True
+                            _close_stream_quietly(stream)
+                            break
+                        choices = getattr(event, "choices", None) or []
+                        if not choices:
+                            continue
+                        fr = getattr(choices[0], "finish_reason", None)
+                        if fr:
+                            round_finish_reason = str(fr)
+                        delta = getattr(choices[0], "delta", None)
+                        if delta is None:
+                            continue
+                        piece = getattr(delta, "content", None)
+                        if piece:
+                            round_text.append(piece)
+                            joined = "".join(round_text)
+                            if _has_raw_tool_markup(joined):
+                                dsml_leaked = True
+                                _close_stream_quietly(stream)
+                                break
+                            chunks.append(piece)
+                            yield {"type": "chunk", "content": piece}
+
+                        delta_tcs = getattr(delta, "tool_calls", None) or []
+                        for dtc in delta_tcs:
+                            idx = getattr(dtc, "index", 0)
+                            idx = 0 if idx is None else int(idx)
+                            entry = tc_acc.setdefault(idx, {
+                                "id": "",
+                                "type": "function",
+                                "function": {"name": "", "arguments": ""},
+                            })
+                            if getattr(dtc, "id", None):
+                                entry["id"] = dtc.id
+                            fn = getattr(dtc, "function", None)
+                            if fn is not None:
+                                if getattr(fn, "name", None):
+                                    entry["function"]["name"] += fn.name
+                                if getattr(fn, "arguments", None):
+                                    entry["function"]["arguments"] += fn.arguments
+                finally:
+                    if status == "cancelled" or dsml_leaked:
+                        _close_stream_quietly(stream)
+
+                if round_finish_reason:
+                    last_finish_reason = round_finish_reason
+
+                if status == "cancelled":
+                    break
+
+                ordered_tcs = [
+                    tc_acc[i] for i in sorted(tc_acc)
+                    if tc_acc[i]["function"]["name"]
+                ]
+                if not ordered_tcs or not use_tools or round_finish_reason == "length":
+                    # If a model leaked DSML or returned empty after gathering tool notes, run clean flattened synthesis.
+                    if (dsml_leaked or not "".join(chunks).strip()) and tool_notes and req_messages is working:
+                        synth_stream = _create_stream_completion(
+                            client, effective_model, _build_synthesis_messages(messages, tool_notes),
+                            timeout=settings.llm_timeout, tools=None,
+                        )
+                        try:
+                            for ev2 in synth_stream:
+                                if _is_cancelled():
+                                    status = "cancelled"
+                                    degraded = True
+                                    _close_stream_quietly(synth_stream)
+                                    break
+                                ch2 = getattr(ev2, "choices", None) or []
+                                if not ch2:
+                                    continue
+                                fr2 = getattr(ch2[0], "finish_reason", None)
+                                if fr2:
+                                    last_finish_reason = str(fr2)
+                                d2 = getattr(ch2[0], "delta", None)
+                                p2 = getattr(d2, "content", None) if d2 is not None else None
+                                if p2 and not _has_raw_tool_markup(p2):
+                                    chunks.append(p2)
+                                    yield {"type": "chunk", "content": p2}
+                        finally:
+                            if status == "cancelled":
+                                _close_stream_quietly(synth_stream)
+                    break
+
+                for pos, tc in enumerate(ordered_tcs):
+                    if not tc["id"]:
+                        tc["id"] = f"call_{round_idx}_{pos}"
+
+                working.append({
+                    "role": "assistant",
+                    "content": "".join(round_text),
+                    "tool_calls": ordered_tcs,
+                })
+                # Guarantee every declared tool_call_id receives a tool result message.
+                for idx_tc, tc in enumerate(ordered_tcs):
+                    if _is_cancelled():
+                        status = "cancelled"
+                        degraded = True
+                        break
+                    if idx_tc >= _MAX_TOOLS_PER_ROUND:
+                        working.append({
+                            "role": "tool",
+                            "tool_call_id": tc["id"],
+                            "content": f"Tool call skipped: per-round limit ({_MAX_TOOLS_PER_ROUND}) reached.",
+                        })
+                        continue
+                    tool_count += 1
+                    fn_name = tc["function"]["name"]
+                    fn_args = tc["function"]["arguments"]
+                    yield {"type": "status", "message": _format_tool_status(fn_name, fn_args)}
+                    output = _execute_tool(
+                        fn_name, fn_args, repo_path, vector_store, ast_index, embedder,
+                        commit_sha=trace.get("commit_sha") or commit_sha,
+                        tool_citations=tool_citations,
+                    )
+                    tool_notes.append((f"{fn_name}({fn_args})", output))
                     working.append({
                         "role": "tool",
                         "tool_call_id": tc["id"],
-                        "content": f"Tool call skipped: per-round limit ({_MAX_TOOLS_PER_ROUND}) reached.",
+                        "content": output,
                     })
-                    continue
-                tool_count += 1
-                fn_name = tc["function"]["name"]
-                fn_args = tc["function"]["arguments"]
-                yield {"type": "status", "message": _format_tool_status(fn_name, fn_args)}
-                output = _execute_tool(
-                    fn_name, fn_args, repo_path, vector_store, ast_index, embedder,
-                    commit_sha=trace.get("commit_sha") or commit_sha,
-                    tool_citations=tool_citations,
-                )
-                tool_notes.append((f"{fn_name}({fn_args})", output))
-                working.append({
-                    "role": "tool",
-                    "tool_call_id": tc["id"],
-                    "content": output,
-                })
+                if status == "cancelled":
+                    break
+
+            if last_finish_reason:
+                trace["finish_reason"] = last_finish_reason
+
             if status == "cancelled":
-                break
+                trace["llm_ok"] = False
+                trace["llm_error"] = "CancelledByClient"
+                trace["tool_calls"] = tool_count
+            elif last_finish_reason == "length":
+                degraded = True
+                status = "partial"
+                trace["llm_ok"] = False
+                trace["llm_error"] = "OutputTruncated(finish_reason=length)"
+                trace["tool_calls"] = tool_count
+            elif last_finish_reason == "content_filter":
+                degraded = True
+                status = "partial" if chunks else "failed"
+                trace["llm_ok"] = False
+                trace["llm_error"] = "ContentFiltered(finish_reason=content_filter)"
+                trace["tool_calls"] = tool_count
+            elif not "".join(chunks).strip():
+                degraded = True
+                status = "failed"
+                trace["llm_ok"] = False
+                trace["llm_error"] = "EmptyModelResponse"
+                trace["tool_calls"] = tool_count
+            else:
+                trace["llm_ok"] = True
+                trace["tool_calls"] = tool_count
+                status = "completed"
+        except Exception as exc:
+            degraded = True
+            trace["llm_ok"] = False
+            trace["llm_error"] = f"{type(exc).__name__}: {exc}"[:200]
+            trace["fallback"] = True
+            trace["tool_calls"] = tool_count
+            logger.error("LLM stream failed, degrading/marking status: %s", exc)
+            if chunks:
+                status = "partial"
+            else:
+                status = "failed"
+                fb = _fallback_answer(results, exc)
+                chunks.append(fb)
+                yield {"type": "chunk", "content": fb}
+        finally:
+            if tool_citations:
+                trace["citations"] = _merge_citations(trace.get("citations") or [], tool_citations)
+            trace["status"] = status
+            trace["llm_latency_ms"] = int((time.perf_counter() - started) * 1000)
 
-        if last_finish_reason:
-            trace["finish_reason"] = last_finish_reason
-
-        if status == "cancelled":
-            trace["llm_ok"] = False
-            trace["llm_error"] = "CancelledByClient"
-            trace["tool_calls"] = tool_count
-        elif last_finish_reason == "length":
-            degraded = True
-            status = "partial"
-            trace["llm_ok"] = False
-            trace["llm_error"] = "OutputTruncated(finish_reason=length)"
-            trace["tool_calls"] = tool_count
-        elif last_finish_reason == "content_filter":
-            degraded = True
-            status = "partial" if chunks else "failed"
-            trace["llm_ok"] = False
-            trace["llm_error"] = "ContentFiltered(finish_reason=content_filter)"
-            trace["tool_calls"] = tool_count
-        elif not "".join(chunks).strip():
-            degraded = True
-            status = "failed"
-            trace["llm_ok"] = False
-            trace["llm_error"] = "EmptyModelResponse"
-            trace["tool_calls"] = tool_count
-        else:
-            trace["llm_ok"] = True
-            trace["tool_calls"] = tool_count
-            status = "completed"
+        answer = "".join(chunks)
+        _record_cost(trace, settings, answer)
+        if not degraded and status == "completed" and answer:
+            _cache_set(cache, cache_key, _pack_cached_result(answer, trace))
+            leader_result = {
+                "answer": answer,
+                "citations": list(trace.get("citations") or []),
+                "commit_sha": trace.get("commit_sha") or "",
+                "snapshot_id": trace.get("snapshot_id") or "",
+                "route": trace.get("route") or "",
+            }
     except Exception as exc:
-        degraded = True
-        trace["llm_ok"] = False
-        trace["llm_error"] = f"{type(exc).__name__}: {exc}"[:200]
-        trace["fallback"] = True
-        trace["tool_calls"] = tool_count
-        logger.error("LLM stream failed, degrading/marking status: %s", exc)
-        if chunks:
-            status = "partial"
-        else:
-            status = "failed"
-            fb = _fallback_answer(results, exc)
-            chunks.append(fb)
-            yield {"type": "chunk", "content": fb}
+        leader_error = exc
+        raise
     finally:
-        if tool_citations:
-            trace["citations"] = _merge_citations(trace.get("citations") or [], tool_citations)
-        trace["status"] = status
-        trace["llm_latency_ms"] = int((time.perf_counter() - started) * 1000)
-
-    answer = "".join(chunks)
-    _record_cost(trace, settings, answer)
-    if not degraded and status == "completed" and answer:
-        _cache_set(cache, cache_key, _pack_cached_result(answer, trace))
+        if role == "leader":
+            _finish_inflight(cache_key, slot, result=leader_result, error=leader_error)
 
 
 def process_query_stream(query: str, repo_path: str, vector_store: VectorStore,

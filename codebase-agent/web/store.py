@@ -2,25 +2,72 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_TS_LOCK = threading.Lock()
+_LAST_TS_US = 0
+
+
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    # Monotonic microsecond ISO timestamp so sub-ms WAL writes always preserve strict ordering on Windows.
+    global _LAST_TS_US
+    now_us = int(datetime.now(timezone.utc).timestamp() * 1_000_000)
+    with _TS_LOCK:
+        if now_us <= _LAST_TS_US:
+            now_us = _LAST_TS_US + 1
+        _LAST_TS_US = now_us
+    return (_EPOCH_UTC + timedelta(microseconds=now_us)).isoformat(timespec="microseconds")
 
 
 class ConversationStore:
     def __init__(self, db_path: str):
-        self.db_path = db_path
+        self.db_path = str(db_path)
+        self._local = threading.local()
+        self._conns_lock = threading.Lock()
+        self._conns: list[sqlite3.Connection] = []
+        self._write_lock = threading.Lock()
         self._init()
 
-    def _conn(self) -> sqlite3.Connection:
-        con = sqlite3.connect(self.db_path)
+    def _get_conn(self) -> sqlite3.Connection:
+        con = getattr(self._local, "con", None)
+        if con is not None:
+            return con
+        con = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
         con.row_factory = sqlite3.Row
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA synchronous=NORMAL")
         con.execute("PRAGMA busy_timeout=5000")
+        con.execute("PRAGMA temp_store=MEMORY")
+        self._local.con = con
+        with self._conns_lock:
+            self._conns.append(con)
         return con
+
+    @contextmanager
+    def _conn(self, *, write: bool = True):
+        con = self._get_conn()
+        if write:
+            with self._write_lock:
+                with con:
+                    yield con
+        else:
+            yield con
+
+    def close(self) -> None:
+        with self._conns_lock:
+            conns, self._conns = self._conns, []
+        for con in conns:
+            try:
+                con.close()
+            except Exception:
+                pass
+        self._local = threading.local()
 
     def _init(self) -> None:
         parent = Path(self.db_path).parent
@@ -115,7 +162,7 @@ class ConversationStore:
             return int(cur.lastrowid)
 
     def recent_traces(self, limit: int = 50, workspace_id: str = "default") -> list[dict]:
-        with self._conn() as con:
+        with self._conn(write=False) as con:
             rows = con.execute(
                 "SELECT * FROM query_traces WHERE workspace_id = ? ORDER BY id DESC LIMIT ?",
                 (workspace_id, limit),
@@ -142,7 +189,7 @@ class ConversationStore:
 
     def metrics_summary(self, days: int = 7, workspace_id: str = "default") -> dict:
         since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
-        with self._conn() as con:
+        with self._conn(write=False) as con:
             rows = con.execute(
                 "SELECT * FROM query_traces WHERE workspace_id = ? AND ts >= ?", (workspace_id, since)
             ).fetchall()
@@ -194,7 +241,7 @@ class ConversationStore:
         return conv_id
 
     def list(self, workspace_id: str = "default") -> list[dict]:
-        with self._conn() as con:
+        with self._conn(write=False) as con:
             rows = con.execute(
                 "SELECT id, repo, title, created_at, updated_at "
                 "FROM conversations WHERE workspace_id = ? ORDER BY updated_at DESC",
@@ -203,7 +250,7 @@ class ConversationStore:
         return [dict(r) for r in rows]
 
     def get(self, conv_id: str, workspace_id: str | None = None) -> dict | None:
-        with self._conn() as con:
+        with self._conn(write=False) as con:
             if workspace_id is not None:
                 row = con.execute(
                     "SELECT id, repo, title, created_at, updated_at FROM conversations WHERE id = ? AND workspace_id = ?",
@@ -226,7 +273,7 @@ class ConversationStore:
         return conversation
 
     def belongs_to(self, conv_id: str, workspace_id: str) -> bool:
-        with self._conn() as con:
+        with self._conn(write=False) as con:
             row = con.execute(
                 "SELECT 1 FROM conversations WHERE id = ? AND workspace_id = ?",
                 (conv_id, workspace_id),
@@ -234,7 +281,7 @@ class ConversationStore:
         return row is not None
 
     def trace_belongs_to(self, trace_id: int, workspace_id: str) -> bool:
-        with self._conn() as con:
+        with self._conn(write=False) as con:
             row = con.execute(
                 "SELECT 1 FROM query_traces WHERE id = ? AND workspace_id = ?",
                 (trace_id, workspace_id),
@@ -242,7 +289,7 @@ class ConversationStore:
         return row is not None
 
     def has_other_workspace_conversations(self, repo: str, workspace_id: str) -> bool:
-        with self._conn() as con:
+        with self._conn(write=False) as con:
             row = con.execute(
                 "SELECT 1 FROM conversations WHERE repo = ? AND workspace_id != ? LIMIT 1",
                 (repo, workspace_id),
@@ -268,7 +315,7 @@ class ConversationStore:
             return int(cur.lastrowid)
 
     def message_count(self, conv_id: str) -> int:
-        with self._conn() as con:
+        with self._conn(write=False) as con:
             row = con.execute(
                 "SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ?", (conv_id,)
             ).fetchone()
@@ -349,7 +396,7 @@ class ConversationStore:
             con.execute(f"UPDATE tasks SET {', '.join(fields)} WHERE task_id = ?", values)
 
     def get_task(self, task_id: str, workspace_id: str | None = None) -> dict | None:
-        with self._conn() as con:
+        with self._conn(write=False) as con:
             if workspace_id is not None:
                 row = con.execute(
                     "SELECT * FROM tasks WHERE task_id = ? AND workspace_id = ?", (task_id, workspace_id)

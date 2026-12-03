@@ -2,6 +2,8 @@ import hashlib
 import time
 from threading import Lock
 import redis
+from redis.backoff import NoBackoff
+from redis.retry import Retry
 
 
 _POOL_LOCK = Lock()
@@ -19,6 +21,8 @@ class Cache:
         self.client = redis.Redis(
             host=host, port=port, db=db, decode_responses=True,
             socket_connect_timeout=socket_timeout, socket_timeout=socket_timeout,
+            # Disable redis-py 8.x implicit connect retry backoff (~15s) so circuit breaker trips quickly.
+            retry=Retry(NoBackoff(), 0),
         )
 
     def _make_key(self, key: str) -> str:
@@ -55,10 +59,18 @@ def get_shared_cache(host: str = "localhost", port: int = 6379, db: int = 0) -> 
         return cache
 
 
+def is_cache_circuit_open(cache: Cache | None) -> bool:
+    if cache is None or not hasattr(cache, "host"):
+        return False
+    endpoint = (cache.host, getattr(cache, "port", 6379), getattr(cache, "db", 0))
+    with _POOL_LOCK:
+        return _CIRCUIT_OPEN_UNTIL.get(endpoint, 0.0) > time.monotonic()
+
+
 def mark_cache_failed(cache: Cache | None, cooldown: float = _DEFAULT_COOLDOWN_SEC) -> None:
-    if cache is None:
+    if cache is None or not hasattr(cache, "host"):
         return
-    endpoint = (cache.host, cache.port, cache.db)
+    endpoint = (cache.host, getattr(cache, "port", 6379), getattr(cache, "db", 0))
     with _POOL_LOCK:
         _CIRCUIT_OPEN_UNTIL[endpoint] = time.monotonic() + cooldown
 
