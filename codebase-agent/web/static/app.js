@@ -2308,9 +2308,29 @@ const MASCOT_LINES = {
 const MASCOT_FX = { happy: ['✨', '♪', '💖'], poke: ['♪', '✨', '💕'], angry: ['💢'], sad: ['💧'], sleep: ['💤'], drag: ['💦'] };
 const MASCOT_ACTS = ['act-hop', 'act-squish', 'act-tilt', 'act-spin', 'act-angry', 'act-sad', 'act-wake'];
 const MASCOT_IDLE_MS = 90000;
-let mascotBubbleTimer = 0, mascotActTimer = 0, mascotThinkTimer = 0, mascotIdleTimer = 0, mascotSleepTimer = 0;
+const MASCOT_FACES = ['joy', 'angry', 'sad', 'thinking', 'sleepy', 'surprised'];
+let mascotBubbleTimer = 0, mascotActTimer = 0, mascotThinkTimer = 0, mascotIdleTimer = 0, mascotSleepTimer = 0, mascotFaceTimer = 0;
 
 function pickOne(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
+
+// Expression to fall back to after a temporary face: follows the current long-lived state.
+function mascotBaseFace() {
+  const m = document.getElementById('mascot');
+  if (!m) return '';
+  if (m.classList.contains('sleeping')) return 'sleepy';
+  if (m.classList.contains('dangling')) return 'surprised';
+  if (m.classList.contains('thinking')) return 'thinking';
+  return '';
+}
+
+// name '' = the default smiling sticker; ms = show temporarily, then return to the base face
+function mascotFace(name, ms) {
+  const img = document.querySelector('#mascot img');
+  if (!img) return;
+  img.src = name ? `/ui/mascot/${name}.png` : '/ui/mascot.png';
+  clearTimeout(mascotFaceTimer);
+  if (ms) mascotFaceTimer = setTimeout(() => mascotFace(mascotBaseFace()), ms);
+}
 
 function mascotSay(text, ms = 2800) {
   const m = document.getElementById('mascot');
@@ -2364,6 +2384,7 @@ function mascotSleep() {
   if (!m) return;
   if (m.classList.contains('thinking')) { mascotResetIdle(); return; }
   m.classList.add('sleeping');
+  mascotFace('sleepy');
   mascotSay(pickOne(MASCOT_LINES.sleep), 3000);
   clearInterval(mascotSleepTimer);
   mascotSleepTimer = setInterval(() => mascotFx('sleep', 1), 1800);
@@ -2375,7 +2396,8 @@ function mascotWake(announce) {
   if (!m || !m.classList.contains('sleeping')) return false;
   m.classList.remove('sleeping');
   clearInterval(mascotSleepTimer);
-  if (announce) { mascotAct('wake', 600); mascotSay(pickOne(MASCOT_LINES.wake)); }
+  if (announce) { mascotAct('wake', 600); mascotFace('surprised', 1200); mascotSay(pickOne(MASCOT_LINES.wake)); }
+  else mascotFace(mascotBaseFace());
   return true;
 }
 
@@ -2387,16 +2409,21 @@ function mascotState(state) {
   clearInterval(mascotThinkTimer);
   m.classList.toggle('thinking', state === 'thinking');
   if (state === 'thinking') {
+    mascotFace('thinking');
     mascotSay(pickOne(MASCOT_LINES.thinking));
     mascotThinkTimer = setInterval(() => mascotSay(pickOne(MASCOT_LINES.thinking)), 4500);
   } else if (state === 'happy') {
     mascotAct('hop', 700);
+    mascotFace('joy', 2500);
     mascotFx('happy', 4);
     mascotSay(pickOne(MASCOT_LINES.happy));
   } else if (state === 'sad') {
     mascotAct('sad', 1800);
+    mascotFace('sad', 3500);
     mascotFx('sad', 2);
     mascotSay(pickOne(MASCOT_LINES.sad), 3500);
+  } else {
+    mascotFace('');
   }
 }
 
@@ -2409,13 +2436,16 @@ function mascotPoke(m) {
   if (m._clicks.length >= 5) {
     m._clicks = [];
     mascotAct('angry', 900);
+    mascotFace('angry', 2000);
     mascotFx('angry', 2);
     mascotSay(pickOne(MASCOT_LINES.angry));
   } else if (m.classList.contains('thinking')) {
     mascotAct('squish', 550);
+    mascotFace('surprised', 900);
     mascotSay(pickOne(MASCOT_LINES.busyPoke));
   } else {
     mascotAct(pickOne(['hop', 'squish', 'tilt', 'spin']), 850);
+    mascotFace(pickOne(['joy', 'joy', 'surprised']), 1600);
     mascotFx('poke', 2);
     mascotSay(pickOne(MASCOT_LINES.poke));
   }
@@ -2455,6 +2485,7 @@ function initMascot() {
         moved = true;
         mascotWake(false);
         m.classList.add('dangling');
+        mascotFace('surprised');
         mascotFx('drag', 1);
         mascotSay(pickOne(MASCOT_LINES.drag), 2000);
       }
@@ -2471,12 +2502,17 @@ function initMascot() {
   });
   window.addEventListener('keydown', mascotResetIdle);
   m.addEventListener('click', () => { if (!moved) mascotPoke(m); });
+  const img = m.querySelector('img');
+  // a missing expression file must never leave a broken image
+  img.addEventListener('error', () => { if (!img.src.endsWith('/ui/mascot.png')) img.src = '/ui/mascot.png'; });
+  MASCOT_FACES.forEach(n => { new Image().src = `/ui/mascot/${n}.png`; });
   mascotResetIdle();
   setTimeout(() => mascotSay(pickOne(MASCOT_LINES.greet), 3200), 1200);
   window.addEventListener('mouseup', () => {
     if (!dragging) return;
     dragging = false;
     m.classList.remove('dragging', 'dangling');
+    if (moved) mascotFace(mascotBaseFace());
     if (moved) {
       try {
         localStorage.setItem('cba.mascotPos', JSON.stringify({
