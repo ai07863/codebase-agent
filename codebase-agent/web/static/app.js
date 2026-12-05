@@ -1501,7 +1501,7 @@ async function askQuestion(paneId) {
     addCitations(bubble, repo, citations, commitSha);
     addFeedback(bubble, repo, q, finalConvId, traceId);
     loadConversations();
-    mascotState(streamStatus === 'completed' ? 'happy' : '');
+    mascotState({ completed: 'happy', partial: 'sad', failed: 'sad' }[streamStatus] || '');
   } catch (e) {
     if (e.name === 'AbortError') {
       if (bubble && fullText) {
@@ -1512,7 +1512,7 @@ async function askQuestion(paneId) {
         pending.textContent = '（已取消）';
       }
     } else {
-      mascotState('');
+      mascotState('sad');
       const target = bubble || pending;
       target.style.color = 'var(--danger)';
       target.textContent = '错误：' + e.message;
@@ -2291,15 +2291,133 @@ async function loadGraph() {
   }
 }
 
-// ===== Mascot (Original Behavior Restored) =====
+// ===== Mascot (actions + speech bubble) =====
+// Lines/emoji live here so the personality can be tuned without touching the logic.
+const MASCOT_LINES = {
+  greet: ['主人好～今天也一起加油吧！', '锅已戴好，随时待命！', '有什么想问的尽管来～'],
+  poke: ['嘿嘿，被发现了～', '呀！别戳脸啦～', '要摸摸头吗？(｡･ω･｡)', '我在这儿呢！', '今天也很努力哦～', '锅、锅不要拿走！'],
+  angry: ['不许再戳啦！💢', '哼，生气了！', '再戳就把锅扣你头上！'],
+  thinking: ['正在努力翻代码…', '嗯…让我想想…', '读文件读到头晕了…', '快好了快好了！', '全力干活中 (ง •̀_•́)ง'],
+  busyPoke: ['别吵～我在干活呢！', '马上就好，等我一下～'],
+  happy: ['搞定啦✨', '完成！快夸夸我～', '嘿嘿，这次也很顺利！'],
+  sad: ['呜…出错了…', '对不起，没做好…💧', '再试一次好不好…'],
+  drag: ['哇！放我下来～', '要带我去哪儿呀？', '飞起来啦！'],
+  sleep: ['Zzz…', '唔…锅好重…'],
+  wake: ['唔…我醒着呢！', '没、没有偷懒！'],
+};
+const MASCOT_FX = { happy: ['✨', '♪', '💖'], poke: ['♪', '✨', '💕'], angry: ['💢'], sad: ['💧'], sleep: ['💤'], drag: ['💦'] };
+const MASCOT_ACTS = ['act-hop', 'act-squish', 'act-tilt', 'act-spin', 'act-angry', 'act-sad', 'act-wake'];
+const MASCOT_IDLE_MS = 90000;
+let mascotBubbleTimer = 0, mascotActTimer = 0, mascotThinkTimer = 0, mascotIdleTimer = 0, mascotSleepTimer = 0;
+
+function pickOne(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
+
+function mascotSay(text, ms = 2800) {
+  const m = document.getElementById('mascot');
+  const b = document.getElementById('mascotBubble');
+  if (!m || !b) return;
+  b.textContent = text;
+  const r = m.getBoundingClientRect();
+  m.classList.toggle('bubble-below', r.top < 70);
+  // keep the bubble inside the viewport horizontally
+  const half = b.offsetWidth / 2, cx = r.left + r.width / 2;
+  const shift = cx - half < 6 ? 6 - (cx - half) : (cx + half > window.innerWidth - 6 ? window.innerWidth - 6 - (cx + half) : 0);
+  b.style.setProperty('--bx', shift.toFixed(0) + 'px');
+  b.classList.add('show');
+  clearTimeout(mascotBubbleTimer);
+  mascotBubbleTimer = setTimeout(() => b.classList.remove('show'), ms);
+}
+
+function mascotFx(kind, n) {
+  const m = document.getElementById('mascot');
+  const set = MASCOT_FX[kind];
+  if (!m || !set) return;
+  for (let i = 0; i < n; i++) {
+    const s = document.createElement('span');
+    s.className = 'mascot-fx';
+    s.textContent = pickOne(set);
+    s.style.left = (20 + Math.random() * 60).toFixed(0) + '%';
+    s.style.setProperty('--dx', (Math.random() * 40 - 20).toFixed(0) + 'px');
+    s.style.animationDelay = (i * 0.15) + 's';
+    m.appendChild(s);
+    setTimeout(() => s.remove(), 2000);
+  }
+}
+
+function mascotAct(name, ms) {
+  const m = document.getElementById('mascot');
+  if (!m) return;
+  m.classList.remove(...MASCOT_ACTS);
+  void m.offsetWidth; // restart the CSS animation when the same action repeats
+  m.classList.add('act-' + name);
+  clearTimeout(mascotActTimer);
+  mascotActTimer = setTimeout(() => m.classList.remove('act-' + name), ms);
+}
+
+function mascotResetIdle() {
+  clearTimeout(mascotIdleTimer);
+  mascotIdleTimer = setTimeout(mascotSleep, MASCOT_IDLE_MS);
+}
+
+function mascotSleep() {
+  const m = document.getElementById('mascot');
+  if (!m) return;
+  if (m.classList.contains('thinking')) { mascotResetIdle(); return; }
+  m.classList.add('sleeping');
+  mascotSay(pickOne(MASCOT_LINES.sleep), 3000);
+  clearInterval(mascotSleepTimer);
+  mascotSleepTimer = setInterval(() => mascotFx('sleep', 1), 1800);
+}
+
+// Returns true if it was asleep.
+function mascotWake(announce) {
+  const m = document.getElementById('mascot');
+  if (!m || !m.classList.contains('sleeping')) return false;
+  m.classList.remove('sleeping');
+  clearInterval(mascotSleepTimer);
+  if (announce) { mascotAct('wake', 600); mascotSay(pickOne(MASCOT_LINES.wake)); }
+  return true;
+}
+
 function mascotState(state) {
   const m = document.getElementById('mascot');
   if (!m) return;
-  m.classList.remove('thinking', 'happy');
-  if (state === 'thinking') m.classList.add('thinking');
-  else if (state === 'happy') {
-    m.classList.add('happy');
-    setTimeout(() => m.classList.remove('happy'), 600);
+  mascotWake(false);
+  mascotResetIdle();
+  clearInterval(mascotThinkTimer);
+  m.classList.toggle('thinking', state === 'thinking');
+  if (state === 'thinking') {
+    mascotSay(pickOne(MASCOT_LINES.thinking));
+    mascotThinkTimer = setInterval(() => mascotSay(pickOne(MASCOT_LINES.thinking)), 4500);
+  } else if (state === 'happy') {
+    mascotAct('hop', 700);
+    mascotFx('happy', 4);
+    mascotSay(pickOne(MASCOT_LINES.happy));
+  } else if (state === 'sad') {
+    mascotAct('sad', 1800);
+    mascotFx('sad', 2);
+    mascotSay(pickOne(MASCOT_LINES.sad), 3500);
+  }
+}
+
+function mascotPoke(m) {
+  mascotResetIdle();
+  if (mascotWake(true)) return;
+  const now = Date.now();
+  m._clicks = (m._clicks || []).filter(t => now - t < 2000);
+  m._clicks.push(now);
+  if (m._clicks.length >= 5) {
+    m._clicks = [];
+    mascotAct('angry', 900);
+    mascotFx('angry', 2);
+    mascotSay(pickOne(MASCOT_LINES.angry));
+  } else if (m.classList.contains('thinking')) {
+    mascotAct('squish', 550);
+    mascotSay(pickOne(MASCOT_LINES.busyPoke));
+  } else {
+    mascotAct(pickOne(['hop', 'squish', 'tilt', 'spin']), 850);
+    mascotFx('poke', 2);
+    mascotSay(pickOne(MASCOT_LINES.poke));
   }
 }
 
@@ -2316,9 +2434,10 @@ function initMascot() {
     }
   } catch (e) {}
 
-  let dragging = false, moved = false, offX = 0, offY = 0;
+  let dragging = false, moved = false, offX = 0, offY = 0, downX = 0, downY = 0;
   m.addEventListener('mousedown', (e) => {
     dragging = true; moved = false;
+    downX = e.clientX; downY = e.clientY;
     m.classList.add('dragging');
     const rect = m.getBoundingClientRect();
     if (m.style.right !== 'auto') {
@@ -2330,7 +2449,15 @@ function initMascot() {
   });
   window.addEventListener('mousemove', (e) => {
     if (dragging) {
-      moved = true;
+      if (!moved) {
+        // small jitter still counts as a click, not a drag
+        if (Math.abs(e.clientX - downX) + Math.abs(e.clientY - downY) < 5) return;
+        moved = true;
+        mascotWake(false);
+        m.classList.add('dangling');
+        mascotFx('drag', 1);
+        mascotSay(pickOne(MASCOT_LINES.drag), 2000);
+      }
       m.style.left = Math.max(0, Math.min(window.innerWidth - m.offsetWidth, e.clientX - offX)) + 'px';
       m.style.top = Math.max(0, Math.min(window.innerHeight - m.offsetHeight, e.clientY - offY)) + 'px';
       return;
@@ -2340,11 +2467,16 @@ function initMascot() {
     const dy = (e.clientY - (rect.top + rect.height / 2)) / window.innerHeight;
     m.style.setProperty('--mx', (dx * 16).toFixed(1) + 'px');
     m.style.setProperty('--my', (dy * 16).toFixed(1) + 'px');
+    if (!m.classList.contains('sleeping')) mascotResetIdle();
   });
+  window.addEventListener('keydown', mascotResetIdle);
+  m.addEventListener('click', () => { if (!moved) mascotPoke(m); });
+  mascotResetIdle();
+  setTimeout(() => mascotSay(pickOne(MASCOT_LINES.greet), 3200), 1200);
   window.addEventListener('mouseup', () => {
     if (!dragging) return;
     dragging = false;
-    m.classList.remove('dragging');
+    m.classList.remove('dragging', 'dangling');
     if (moved) {
       try {
         localStorage.setItem('cba.mascotPos', JSON.stringify({

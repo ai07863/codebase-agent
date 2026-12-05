@@ -1048,7 +1048,59 @@ button:disabled { opacity: 0.5; filter: grayscale(0.4); cursor: not-allowed; }
 }
 .mascot.dragging { cursor: grabbing; }
 .mascot.thinking img { animation: mascot-shake 0.45s ease-in-out infinite; }
-.mascot.happy img { animation: mascot-hop 0.6s ease; }
+.mascot.sleeping img { animation: mascot-sleep 3s ease-in-out infinite; }
+.mascot.dangling img { transform-origin: 50% 0; animation: mascot-dangle 0.5s ease-in-out infinite alternate; }
+/* one-shot actions: declared last so they win over idle/hover/thinking */
+.mascot.act-hop img { animation: mascot-hop 0.6s ease; }
+.mascot.act-squish img { animation: mascot-squish 0.5s ease; }
+.mascot.act-tilt img { animation: mascot-tilt 0.8s ease-in-out; }
+.mascot.act-spin img { animation: mascot-spin 0.7s ease-in-out; }
+.mascot.act-angry img { animation: mascot-angry 0.8s linear; }
+.mascot.act-sad img { animation: mascot-sad 1.8s ease-in-out; }
+.mascot.act-wake img { animation: mascot-wake 0.5s ease-out; }
+
+.mascot-bubble {
+  position: absolute;
+  bottom: 100%;
+  left: 50%;
+  margin-bottom: 6px;
+  width: max-content;
+  max-width: 180px;
+  padding: 6px 10px;
+  border: 2px solid #ff8fc1;
+  border-radius: 12px;
+  background: #fff;
+  color: #3a3a4a;
+  font-size: 13px;
+  line-height: 1.4;
+  text-align: center;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
+  pointer-events: none;
+  opacity: 0;
+  transform: translateX(calc(-50% + var(--bx, 0px))) translateY(6px) scale(0.85);
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+.mascot-bubble::after {
+  content: '';
+  position: absolute;
+  top: 100%;
+  left: calc(50% - var(--bx, 0px));
+  margin-left: -6px;
+  border: 6px solid transparent;
+  border-top-color: #ff8fc1;
+}
+.mascot-bubble.show { opacity: 1; transform: translateX(calc(-50% + var(--bx, 0px))) translateY(0) scale(1); }
+.mascot.bubble-below .mascot-bubble { bottom: auto; top: 100%; margin: 6px 0 0; }
+.mascot.bubble-below .mascot-bubble::after { top: auto; bottom: 100%; border-top-color: transparent; border-bottom-color: #ff8fc1; }
+
+.mascot-fx {
+  position: absolute;
+  top: 15%;
+  font-size: 20px;
+  pointer-events: none;
+  opacity: 0;
+  animation: mascot-fx-rise 1.3s ease-out forwards;
+}
 
 @keyframes mascot-float {
   0%, 100% { transform: translateY(0) scale(1); }
@@ -1067,6 +1119,55 @@ button:disabled { opacity: 0.5; filter: grayscale(0.4); cursor: not-allowed; }
   30% { transform: translateY(-18px) scale(1.08); }
   60% { transform: translateY(0) scale(0.95); }
   100% { transform: translateY(0) scale(1); }
+}
+@keyframes mascot-squish {
+  0%, 100% { transform: scale(1, 1); }
+  30% { transform: scale(1.15, 0.8); }
+  55% { transform: scale(0.9, 1.12); }
+  75% { transform: scale(1.04, 0.96); }
+}
+@keyframes mascot-tilt {
+  0%, 100% { transform: rotate(0); }
+  30%, 70% { transform: translateY(-2px) rotate(-12deg); }
+}
+@keyframes mascot-spin {
+  0% { transform: translateY(0) rotateY(0); }
+  50% { transform: translateY(-12px) rotateY(180deg); }
+  100% { transform: translateY(0) rotateY(360deg); }
+}
+@keyframes mascot-angry {
+  0%, 100% { transform: translateX(0) scale(1); }
+  10%, 30%, 50%, 70% { transform: translateX(-6px) scale(1.06); }
+  20%, 40%, 60%, 80% { transform: translateX(6px) scale(1.06); }
+}
+@keyframes mascot-sad {
+  0%, 100% { transform: translateY(0) scale(1) rotate(0); }
+  20%, 80% {
+    transform: translateY(5px) scale(1, 0.94) rotate(-5deg);
+    filter: grayscale(0.35) drop-shadow(0 6px 12px rgba(0, 0, 0, 0.45));
+  }
+}
+@keyframes mascot-wake {
+  0%, 100% { transform: translateY(0) scale(1); }
+  40% { transform: translateY(-14px) scale(1.06, 1.1); }
+}
+@keyframes mascot-sleep {
+  0%, 100% { transform: rotate(-6deg) scale(1, 1); filter: brightness(0.85) drop-shadow(0 6px 12px rgba(0, 0, 0, 0.45)); }
+  50% { transform: rotate(-6deg) translateY(2px) scale(1.02, 0.97); filter: brightness(0.85) drop-shadow(0 6px 12px rgba(0, 0, 0, 0.45)); }
+}
+@keyframes mascot-dangle {
+  from { transform: rotate(-8deg); }
+  to { transform: rotate(8deg); }
+}
+@keyframes mascot-fx-rise {
+  0% { opacity: 0; transform: translate(0, 0) scale(0.6); }
+  20% { opacity: 1; transform: translate(0, -8px) scale(1); }
+  100% { opacity: 0; transform: translate(var(--dx, 0px), -50px) scale(1.1); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mascot img { animation: none !important; }
+  .mascot-fx { display: none; }
+  .mascot-bubble { transition: none; }
 }
 
 /* ===== Toast ===== */
