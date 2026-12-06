@@ -616,12 +616,26 @@ def test_p2_2_file_endpoint_reads_exact_git_commit_ref(tmp_path: Path, monkeypat
     assert commit2 != commit1
 
     # Requesting commit1 returns v1 source even though working tree is at v2
-    r_old = client.get(f"/repos/ver_repo/file?path=mod.py&ref={commit1}")
+    web_main._read_git_blob_cached.cache_clear()
+    orig_run = web_main.subprocess.run
+    git_show_calls = {"n": 0}
+
+    def _counting_run(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and "show" in cmd:
+            git_show_calls["n"] += 1
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(web_main.subprocess, "run", _counting_run)
+    r_old = client.get(f"/repos/ver_repo/file?path=mod.py&ref={commit1}&start=1")
     assert r_old.status_code == 200
     body = r_old.json()
     assert "'v1'" in body["content"]
     assert body["ref"] == commit1
     assert body["ref_fallback"] is False
+    # Paging the same immutable commit blob hits the LRU cache without respawning git show
+    r_page2 = client.get(f"/repos/ver_repo/file?path=mod.py&ref={commit1}&start=2")
+    assert r_page2.status_code == 200
+    assert git_show_calls["n"] == 1
 
 
 # ---------------------------------------------------------------------------

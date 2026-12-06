@@ -19,7 +19,10 @@ let singlePane = false;
 let selectedModel = '';
 
 // Viewer state
-let viewerState = { repo: '', path: '', start: 1, end: 0, firstLine: 1, totalLines: 0, content: '' };
+let viewerState = { repo: '', path: '', ref: '', start: 1, end: 0, hlStart: 0, hlEnd: 0, firstLine: 1, totalLines: 0, content: '' };
+const viewerPageCache = new Map();
+let viewerReqSeq = 0;
+let viewerSearchTimer = null;
 
 // Diagram zoom state
 let diagramSvg = null;
@@ -523,22 +526,30 @@ function initDiagramViewer() {
 
 // ===== File Viewer Modal (with search, paging, copy) =====
 function closeViewer() {
+  viewerReqSeq++;
+  viewerPageCache.clear();
+  if (viewerSearchTimer) { clearTimeout(viewerSearchTimer); viewerSearchTimer = null; }
   document.getElementById('viewer').classList.remove('open');
 }
 
-function renderViewerLines() {
+function renderViewerLines(opts = {}) {
   const body = document.getElementById('viewerBody');
   const kw = (document.getElementById('viewerSearch').value || '').trim().toLowerCase();
   const lines = viewerState.content.split(/\r?\n/);
   const frag = document.createDocumentFragment();
+  const hlStart = viewerState.hlStart || 0;
+  const hlEnd = viewerState.hlEnd || 0;
   let firstMatch = null;
-  lines.forEach((text, i) => {
+  let firstHl = null;
+  for (let i = 0; i < lines.length; i++) {
+    const text = lines[i];
     const n = i + viewerState.firstLine;
-    const isRangeHl = n >= viewerState.start && (viewerState.end === 0 || n <= viewerState.end);
+    const isRangeHl = hlStart > 0 && n >= hlStart && n <= hlEnd;
     const isKwMatch = kw && text.toLowerCase().includes(kw);
     const row = document.createElement('div');
     row.className = 'code-line' + (isKwMatch ? ' match-hl' : (isRangeHl ? ' hl' : ''));
     if (isKwMatch && !firstMatch) firstMatch = row;
+    if (isRangeHl && !firstHl) firstHl = row;
     const ln = document.createElement('span');
     ln.className = 'ln';
     ln.textContent = String(n);
@@ -547,11 +558,15 @@ function renderViewerLines() {
     lc.textContent = text;
     row.append(ln, lc);
     frag.appendChild(row);
-  });
-  body.innerHTML = '';
-  body.appendChild(frag);
-  const target = firstMatch || body.querySelector('.code-line.hl');
-  if (target) target.scrollIntoView({ block: 'center' });
+  }
+  body.replaceChildren(frag);
+  if (opts.scrollToTop) {
+    body.scrollTop = 0;
+  } else {
+    const target = firstMatch || firstHl;
+    if (target) target.scrollIntoView({ block: 'center' });
+    else body.scrollTop = 0;
+  }
 
   const prevBtn = document.getElementById('viewerPrevBtn');
   const nextBtn = document.getElementById('viewerNextBtn');
@@ -561,7 +576,12 @@ function renderViewerLines() {
 }
 
 function filterViewerLines() {
-  if (viewerState.content) renderViewerLines();
+  if (!viewerState.content) return;
+  if (viewerSearchTimer) clearTimeout(viewerSearchTimer);
+  viewerSearchTimer = setTimeout(() => {
+    viewerSearchTimer = null;
+    if (viewerState.content) renderViewerLines();
+  }, 80);
 }
 
 function copyViewerCode() {
@@ -573,26 +593,53 @@ function pageViewer(dir) {
   const nextStart = dir < 0
     ? Math.max(1, viewerState.firstLine - step)
     : Math.min(viewerState.totalLines, viewerState.firstLine + step);
-  openViewer(viewerState.path, nextStart, 0, viewerState.repo, viewerState.ref || '');
+  openViewer(viewerState.path, nextStart, 0, viewerState.repo, viewerState.ref || '', { isPaging: true });
 }
 
-async function openViewer(path, start, end, repoOverride, ref) {
+async function openViewer(path, start, end, repoOverride, ref, opts = {}) {
   const repo = repoOverride || activeRepo;
   if (!repo) { showToast('请先选择仓库'); return; }
+  const isPaging = Boolean(opts && opts.isPaging);
   const cleanRef = (ref && /^[0-9a-fA-F]{7,40}$/.test(String(ref))) ? String(ref) : '';
+  const reqStart = Math.max(1, parseInt(start, 10) || 1);
+  const reqEnd = Math.max(0, parseInt(end, 10) || 0);
+  const hlStart = isPaging ? 0 : (reqEnd > 0 || reqStart > 1 ? reqStart : 0);
+  const hlEnd = isPaging ? 0 : (reqEnd >= reqStart ? reqEnd : hlStart);
+
   const overlay = document.getElementById('viewer');
   const body = document.getElementById('viewerBody');
   const searchInput = document.getElementById('viewerSearch');
-  if (searchInput) searchInput.value = '';
-  const baseTitle = `${repo} / ${path}` + (start && String(start) !== '1' ? ':' + start : '');
+  const prevBtn = document.getElementById('viewerPrevBtn');
+  const nextBtn = document.getElementById('viewerNextBtn');
+  const baseTitle = `${repo} / ${path}` + (!isPaging && reqStart > 1 ? ':' + reqStart : '');
+
+  if (!isPaging) {
+    viewerPageCache.clear();
+    if (searchInput) searchInput.value = '';
+    body.innerHTML = '<div style="padding:14px;color:var(--muted)">加载源码中...</div>';
+  } else {
+    if (prevBtn) prevBtn.disabled = true;
+    if (nextBtn) nextBtn.disabled = true;
+  }
   document.getElementById('viewerPath').textContent = cleanRef ? `${baseTitle} @ ${cleanRef.slice(0, 8)}` : baseTitle;
-  body.innerHTML = '<div style="padding:14px;color:var(--muted)">加载源码中...</div>';
   overlay.classList.add('open');
+
+  const cacheKey = `${repo}|${cleanRef}|${path}|${reqStart}|${reqEnd}`;
+  const seq = ++viewerReqSeq;
   try {
-    const qs = new URLSearchParams({ path: path, start: start || 1 });
-    if (end) qs.set('end', end);
-    if (cleanRef) qs.set('ref', cleanRef);
-    const data = await apiGet(`/repos/${encodeURIComponent(repo)}/file?` + qs.toString());
+    let data = viewerPageCache.get(cacheKey);
+    if (!data) {
+      const qs = new URLSearchParams({ path: path, start: reqStart });
+      if (reqEnd) qs.set('end', reqEnd);
+      if (cleanRef) qs.set('ref', cleanRef);
+      data = await apiGet(`/repos/${encodeURIComponent(repo)}/file?` + qs.toString());
+      if (seq !== viewerReqSeq) return;
+      viewerPageCache.set(cacheKey, data);
+      if (viewerPageCache.size > 16) {
+        const oldest = viewerPageCache.keys().next().value;
+        viewerPageCache.delete(oldest);
+      }
+    }
     if (cleanRef && data.ref_fallback) {
       document.getElementById('viewerPath').textContent = `${baseTitle}（原提交 ${cleanRef.slice(0, 8)} 不在浅克隆中，已显示当前工作树）`;
     }
@@ -602,12 +649,15 @@ async function openViewer(path, start, end, repoOverride, ref) {
       ref: cleanRef,
       start: Math.max(1, parseInt(data.start, 10) || 1),
       end: parseInt(data.end, 10) || 0,
+      hlStart: hlStart,
+      hlEnd: hlEnd,
       firstLine: Math.max(1, parseInt(data.first_line, 10) || 1),
       totalLines: parseInt(data.total_lines, 10) || 0,
       content: data.content || '',
     };
-    renderViewerLines();
+    renderViewerLines({ scrollToTop: isPaging });
   } catch (e) {
+    if (seq !== viewerReqSeq) return;
     body.innerHTML = '';
     const err = document.createElement('div');
     err.style.cssText = 'padding:14px;color:var(--danger)';
@@ -2477,6 +2527,7 @@ function initMascot() {
     offX = e.clientX - rect.left; offY = e.clientY - rect.top;
     e.preventDefault();
   });
+  let mascotRaf = 0, lastMx = 0, lastMy = 0;
   window.addEventListener('mousemove', (e) => {
     if (dragging) {
       if (!moved) {
@@ -2493,13 +2544,22 @@ function initMascot() {
       m.style.top = Math.max(0, Math.min(window.innerHeight - m.offsetHeight, e.clientY - offY)) + 'px';
       return;
     }
-    const rect = m.getBoundingClientRect();
-    const dx = (e.clientX - (rect.left + rect.width / 2)) / window.innerWidth;
-    const dy = (e.clientY - (rect.top + rect.height / 2)) / window.innerHeight;
-    m.style.setProperty('--mx', (dx * 16).toFixed(1) + 'px');
-    m.style.setProperty('--my', (dy * 16).toFixed(1) + 'px');
-    if (!m.classList.contains('sleeping')) mascotResetIdle();
-  });
+    // Skip parallax tracking when a full-screen modal covers the mascot.
+    if (document.querySelector('.viewer-overlay.open')) return;
+    lastMx = e.clientX;
+    lastMy = e.clientY;
+    if (mascotRaf) return;
+    mascotRaf = requestAnimationFrame(() => {
+      mascotRaf = 0;
+      if (dragging || document.querySelector('.viewer-overlay.open')) return;
+      const rect = m.getBoundingClientRect();
+      const dx = (lastMx - (rect.left + rect.width / 2)) / window.innerWidth;
+      const dy = (lastMy - (rect.top + rect.height / 2)) / window.innerHeight;
+      m.style.setProperty('--mx', (dx * 16).toFixed(1) + 'px');
+      m.style.setProperty('--my', (dy * 16).toFixed(1) + 'px');
+      if (!m.classList.contains('sleeping')) mascotResetIdle();
+    });
+  }, { passive: true });
   window.addEventListener('keydown', mascotResetIdle);
   m.addEventListener('click', () => { if (!moved) mascotPoke(m); });
   const img = m.querySelector('img');

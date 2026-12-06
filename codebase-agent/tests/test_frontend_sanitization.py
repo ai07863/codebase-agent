@@ -54,3 +54,15 @@ def test_ui_supports_cyber_theme_abort_and_pr_dashboard():
     assert "AbortController" in js
     assert "/refresh" in js
     assert "pr-dashboard" in js
+
+
+def test_code_viewer_avoids_expensive_compositing_and_throttles_paging():
+    css = APP_CSS.read_text(encoding="utf-8")
+    js = APP_JS.read_text(encoding="utf-8")
+    assert "backdrop-filter" not in css
+    assert "background-attachment: fixed" not in css
+    assert "contain: layout style paint" in css
+    assert "animation-play-state: paused" in css
+    assert "viewerPageCache" in js
+    assert "requestAnimationFrame" in js
+    assert "isPaging" in js

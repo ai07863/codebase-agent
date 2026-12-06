@@ -33,13 +33,20 @@
 html, body {
   height: 100%;
   font-family: var(--sans);
-  background: radial-gradient(1200px 600px at 20% -10%, #241640 0%, var(--bg) 55%);
-  background-attachment: fixed;
+  background: var(--bg);
   color: var(--text);
   font-size: 14px;
   line-height: 1.55;
   overflow-x: hidden;
   -webkit-text-size-adjust: 100%;
+}
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background: radial-gradient(1200px 600px at 20% -10%, #241640 0%, var(--bg) 55%);
 }
 
 /* ===== Header / Topbar (Original Neon Gradient) ===== */
@@ -928,8 +935,7 @@ button:disabled { opacity: 0.5; filter: grayscale(0.4); cursor: not-allowed; }
 .viewer-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(6, 4, 14, 0.72);
-  backdrop-filter: blur(4px);
+  background: rgba(6, 4, 14, 0.80);
   display: none;
   align-items: center;
   justify-content: center;
@@ -949,7 +955,7 @@ button:disabled { opacity: 0.5; filter: grayscale(0.4); cursor: not-allowed; }
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  box-shadow: 0 8px 40px rgba(167, 139, 250, 0.35);
+  box-shadow: 0 12px 28px rgba(167, 139, 250, 0.28);
 }
 
 .viewer-head {
@@ -982,6 +988,9 @@ button:disabled { opacity: 0.5; filter: grayscale(0.4); cursor: not-allowed; }
   font-size: 12.5px;
   line-height: 1.55;
   padding: 10px 0;
+  contain: layout style paint;
+  will-change: scroll-position;
+  overscroll-behavior: contain;
 }
 .metrics-body {
   flex: 1;
@@ -992,7 +1001,7 @@ button:disabled { opacity: 0.5; filter: grayscale(0.4); cursor: not-allowed; }
   gap: 16px;
   background: #140f22;
 }
-.code-line { display: flex; white-space: pre; }
+.code-line { display: flex; white-space: pre; contain: layout style; }
 .code-line .ln {
   width: 54px;
   flex: 0 0 54px;
@@ -1164,6 +1173,8 @@ button:disabled { opacity: 0.5; filter: grayscale(0.4); cursor: not-allowed; }
   20% { opacity: 1; transform: translate(0, -8px) scale(1); }
   100% { opacity: 0; transform: translate(var(--dx, 0px), -50px) scale(1.1); }
 }
+/* Pause hidden mascot animations while any full-screen modal overlay is open */
+body:has(.viewer-overlay.open) .mascot img { animation-play-state: paused !important; }
 @media (prefers-reduced-motion: reduce) {
   .mascot img { animation: none !important; }
   .mascot-fx { display: none; }

@@ -13,6 +13,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from threading import Event, Lock, Thread
 from contextlib import asynccontextmanager, contextmanager
@@ -1650,6 +1651,25 @@ def _safe_rel_posix(path: str) -> str:
     return rel.lstrip("./")
 
 
+class _GitBlobMiss(Exception):
+    pass
+
+
+@lru_cache(maxsize=64)
+def _read_git_blob_cached(repo_path_str: str, commit_sha: str, rel_posix: str) -> bytes:
+    """Cache immutable git commit blob bytes to avoid spawning git.exe on every viewer page flip."""
+    show = subprocess.run(
+        ["git", "-C", repo_path_str, "show", f"{commit_sha}:{rel_posix}"],
+        capture_output=True, timeout=10,
+    )
+    if show.returncode != 0:
+        raise _GitBlobMiss()
+    raw_bytes = show.stdout
+    if len(raw_bytes) > _MAX_VIEW_BYTES:
+        raise HTTPException(status_code=413, detail="File too large to display")
+    return raw_bytes
+
+
 @app.get("/repos/{repo_name}/file", response_model=FileView)
 def read_repo_file(repo_name: str, path: str, start: int = 1, end: int = 0, ref: str | None = None):
     repo_path = _ensure_repo(repo_name)
@@ -1661,14 +1681,11 @@ def read_repo_file(repo_name: str, path: str, start: int = 1, end: int = 0, ref:
             rel_posix = _safe_rel_posix(path)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        show = subprocess.run(
-            ["git", "-C", str(repo_path), "show", f"{clean_ref}:{rel_posix}"],
-            capture_output=True, timeout=10,
-        )
-        if show.returncode == 0:
-            raw_bytes = show.stdout
-            if len(raw_bytes) > _MAX_VIEW_BYTES:
-                raise HTTPException(status_code=413, detail="File too large to display")
+        try:
+            raw_bytes = _read_git_blob_cached(str(repo_path), clean_ref, rel_posix)
+        except _GitBlobMiss:
+            ref_fallback = True
+        else:
             try:
                 text = raw_bytes.decode("utf-8")
             except UnicodeDecodeError as exc:
@@ -1679,7 +1696,6 @@ def read_repo_file(repo_name: str, path: str, start: int = 1, end: int = 0, ref:
                 end=end or window["total_lines"], total_lines=window["total_lines"],
                 first_line=window["first_line"], ref=clean_ref, ref_fallback=False,
             )
-        ref_fallback = True
 
     try:
         target = resolve_repo_file(repo_path, path)
